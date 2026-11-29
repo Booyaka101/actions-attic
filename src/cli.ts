@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { Api, BudgetExhausted, HttpError, NetworkError } from './api.js';
+import { Api, BudgetExhausted, HttpError, NetworkError, runReport } from './api.js';
 import { Archive, type RunRecord } from './archive.js';
 import { FsBackend, RefBackend, normalizeRef } from './backend.js';
 import { computeFlake, formatFlake } from './flake.js';
@@ -38,7 +38,7 @@ COMMANDS
   backfill <owner/repo>      Walk history backwards only
   incremental <owner/repo>   Append new runs only
   pull <owner/repo>          Copy an archive ref down into a local directory
-  preflight <owner/repo>     What the 2026-10-01 retention change will delete, and what is archived
+  preflight <owner/repo>     What is past the retention cutoff, and what is archived
   provenance <package>       Which npm versions point signed provenance at a run, and is it archived
   show-run <id>              Print the archived record for one run id
   build                      Build a SQLite index over the archive
@@ -695,9 +695,9 @@ export async function main(argv: string[]): Promise<number> {
     case 'pull':
       return cmdPull(args);
     case 'preflight':
-      return cmdPreflight(args);
+      return runReport('preflight', () => cmdPreflight(args));
     case 'provenance':
-      return cmdProvenance(args);
+      return runReport('provenance', () => cmdProvenance(args));
     case 'show-run':
       return cmdShowRun(args);
     case 'build':

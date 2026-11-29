@@ -77,6 +77,8 @@ export interface PreflightOptions extends RetentionOptions {
 }
 
 export interface PreflightResult extends Omit<RetentionWindow, 'repoCreatedAt'> {
+  /** Present when runs were listed and compared by ID rather than counted. */
+  runComparison?: 'ids';
   atRisk: Tally;
   archived: Tally;
   unarchived: Tally & { total: number };
@@ -218,6 +220,10 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   const log = opts.log ?? (() => {});
   const warn = opts.warn ?? (() => {});
   const { api, archive, owner, repo } = opts;
+  const target = `${owner}/${repo}`;
+  if (archive.manifest.repo.toLowerCase() !== target.toLowerCase()) {
+    throw new Error(`archive belongs to ${archive.manifest.repo}, not ${target}. Choose the matching archive or repository.`);
+  }
 
   const retention = await resolveRetention(opts);
   const { retentionDays, retentionSource, cutoffIso } = retention;
@@ -306,7 +312,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
           requireFullListing: true,
           store: async (batch) => {
             for (const run of batch) {
-              if (run.created_at >= cutoffIso || seen.has(run.id)) continue;
+              if (seen.has(run.id)) continue;
               seen.add(run.id);
               const month = monthOf(run.created_at);
               if (archivedRunIds.get(month)?.has(run.id)) continue;
@@ -387,6 +393,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
     total: unarchivedRuns + fresh.checks + fresh.statuses,
   };
   return {
+    ...(opts.verifyRuns ? { runComparison: 'ids' as const } : {}),
     retentionDays,
     retentionSource,
     cutoffIso,
@@ -428,6 +435,9 @@ export function retentionLines(window: Omit<RetentionWindow, 'repoCreatedAt'>, n
   ];
 }
 
+export const RUN_COMPARISON_NOTE =
+  'Compared workflow run IDs visible to this token. Runs already deleted by GitHub cannot be verified.';
+
 /** Plain-text report. `nextCommand` is what to run when something is unarchived. */
 export function formatPreflight(result: PreflightResult, nextCommand: string): string {
   const lines = [
@@ -435,6 +445,7 @@ export function formatPreflight(result: PreflightResult, nextCommand: string): s
     `at risk: ${tally(result.atRisk)}`,
     `already archived: ${tally(result.archived)}`,
   ];
+  if (result.runComparison === 'ids') lines.push(RUN_COMPARISON_NOTE);
   if (result.unarchived.total > 0) {
     lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${nextCommand}`);
   } else {

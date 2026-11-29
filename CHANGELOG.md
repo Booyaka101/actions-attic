@@ -6,7 +6,14 @@
 
 - Preflight can compare visible workflow run IDs with the archive via `--verify-runs`
   (Action: `verify-runs: true`). This catches missing runs hidden by matching totals.
-  The default count-based check is unchanged.
+  Verified reports include `runComparison: "ids"` in JSON. Incomplete or inconsistent
+  run listings cause an error. The default count-based check still uses the same requests.
+
+### Fixed
+
+- Report-only commands and Action modes no longer pass when the request budget runs out
+  while opening the Git archive. There is no checkpoint to resume for a report.
+- Preflight rejects an archive whose manifest names a different repository.
 
 ## 1.4.1 - 2026-09-29
 

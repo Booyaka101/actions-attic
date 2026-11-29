@@ -262,8 +262,29 @@ test('the preflight summary counts what is at risk and agrees with its own windo
     assert.match(summary, /Retention window: 1 day \(--retention-days\)\./);
     assert.match(summary, /\*\*12 records are not archived\*\*/);
     assert.match(summary, /<td>workflow runs<\/td><td>12<\/td><td>0<\/td><td>12<\/td>/);
+    assert.match(summary, /Compared workflow run IDs visible to this token/);
     assert.equal(outputs['unarchived-total'], '12');
-    assert.equal(JSON.parse(outputs['preflight-json']).retentionSource, 'flag');
+    const result = JSON.parse(outputs['preflight-json']);
+    assert.equal(result.retentionSource, 'flag');
+    assert.equal(result.runComparison, 'ids');
+  } finally {
+    await gh.close();
+  }
+});
+
+test('preflight fails without outputs if its budget runs out while opening the archive ref', async () => {
+  const { fetchImpl, git } = makeGitHub();
+  git.refs.set('attic/archive', 'existing');
+  const gh = await serve(fetchImpl);
+  try {
+    const { code, stdout, summary, outputs } = await runAction(
+      { token: 't', mode: 'preflight', 'verify-runs': 'true', 'fail-on-unarchived': 'true', 'max-requests': '1' },
+      { GITHUB_API_URL: gh.url },
+    );
+    assert.equal(code, 1, stdout);
+    assert.match(stdout, /preflight ran out of request budget/);
+    assert.equal(summary, '');
+    assert.equal(outputs['preflight-json'], undefined);
   } finally {
     await gh.close();
   }

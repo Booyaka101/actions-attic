@@ -170,7 +170,7 @@ ci: 44 runs, 41 success, 3 failure, flake rate 6.8% (peak 2026-08 at 9.7%)
 `pull` does the same for an archive the Action already wrote to a ref, so you never have to
 remember a refspec.
 
-## Will this repository lose anything on October 1?
+## What is past this repository's retention cutoff?
 
 `preflight` answers exactly that: it resolves the retention window (an explicit
 `--retention-days`, else the repository's own retention setting, else GitHub's 90-day
@@ -226,9 +226,14 @@ an empty one costs about what the backfill it recommends would.
 For a gate that compares workflow run IDs even when the totals match, use
 `actions-attic preflight <owner/repo> --verify-runs --fail-on-unarchived`. This lists all
 workflow runs GitHub still returns from before the cutoff and compares their IDs with the
-archive. It can use more API requests than the default count-based check. If it runs out of
-request budget or hits GitHub's listing cap within a single second, it errors instead of
-reporting a partial result. It cannot verify runs GitHub has already deleted.
+archive. It can use more API requests than the default count-based check. It errors rather
+than reporting a partial result if it runs out of request budget, receives inconsistent run
+pages, or hits GitHub's listing cap within a single second. On success, `--json` and the
+Action's `preflight-json` output include `"runComparison": "ids"`.
+
+This check covers run IDs visible to the token, not individual re-run attempts or runs
+GitHub has already deleted. Check runs and commit statuses still use the per-commit lookup
+described above.
 
 The Action runs it on a schedule with `mode: preflight`:
 

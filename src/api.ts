@@ -29,6 +29,18 @@ export class BudgetExhausted extends Error {
   }
 }
 
+/** Reports cannot resume, including budget stops before the archive finishes opening. */
+export async function runReport<T>(name: string, report: () => Promise<T>): Promise<T> {
+  try {
+    return await report();
+  } catch (err) {
+    if (err instanceof BudgetExhausted) {
+      throw new Error(`${name} ran out of request budget (${err.reason}). Raise the request budget or retry later.`);
+    }
+    throw err;
+  }
+}
+
 export class NetworkError extends Error {
   constructor(url: string, cause: unknown) {
     super(`could not reach ${url} (${describe(cause)}). Check your network or proxy settings.`);
@@ -74,6 +86,8 @@ export interface ListOptions<T> {
   key?: string | null;
   /** Return false to stop before paginating, e.g. when total_count hits the 1,000 cap. */
   onFirstPage?: (totalCount: number) => boolean;
+  /** For exact enveloped lists: reject a missing, changing or unreconciled total_count. */
+  requireConsistentTotal?: boolean;
   /** Return true to stop after the page just consumed. */
   stop?: (page: T[], all: T[]) => boolean | Promise<boolean>;
   /** Accumulator that survives a thrown BudgetExhausted, so partial work is kept. */
@@ -321,6 +335,14 @@ export class Api {
     for (let page = startPage; page <= lastPage; page++) {
       const { data } = await this.request<unknown>(path, { params: { ...params, per_page: perPage, page } });
       const { items, total } = unwrap<T>(data, key);
+      if (opts.requireConsistentTotal) {
+        if (total === null || !Number.isSafeInteger(total) || total < 0) {
+          throw new Error(`cannot verify ${path}: invalid total or missing ${key ?? 'items'} array`);
+        }
+        if (page !== startPage && total !== totalCount) {
+          throw new Error(`cannot verify ${path}: total changed from ${totalCount} to ${total} while paginating`);
+        }
+      }
       if (page === startPage) totalCount = total ?? items.length;
       if (page === 1 && opts.onFirstPage && !opts.onFirstPage(totalCount)) {
         all.push(...items);
@@ -330,7 +352,13 @@ export class Api {
       all.push(...items);
       opts.onPage?.(page, items);
 
-      if (items.length < perPage) return { items: all.slice(before), totalCount, complete: true, aborted: false };
+      if (items.length < perPage) {
+        const rows = all.length - before + (startPage - 1) * perPage;
+        if (opts.requireConsistentTotal && rows !== totalCount) {
+          throw new Error(`cannot verify ${path}: returned ${rows} of ${totalCount} rows`);
+        }
+        return { items: all.slice(before), totalCount, complete: true, aborted: false };
+      }
       if (opts.stop && (await opts.stop(items, all)))
         return { items: all.slice(before), totalCount, complete: false, aborted: false };
       if (page === lastPage) complete = false;

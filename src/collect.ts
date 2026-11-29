@@ -141,7 +141,7 @@ async function walkWindow(
   if (progress.has(key)) return; // already captured by an earlier invocation
 
   if (!progress.has(`${key}:split`)) {
-    const { capped, complete } = await drain(ctx, key, store, progress);
+    const { capped, complete } = await drain(ctx, key, store, progress, { requireFullListing });
     if (!capped) {
       if (!complete) {
         ctx.warn(`stopped paginating ${key} early${requireFullListing ? '' : '; it will resume on the next run'}`);
@@ -167,7 +167,7 @@ async function walkWindow(
         `GitHub will not return more than ${SEARCH_CAP} for one search, so that second is capped`,
     );
     // Take everything GitHub will still hand over for that second.
-    await drain(ctx, key, store, progress, SEARCH_CAP / 100);
+    await drain(ctx, key, store, progress, { maxPages: SEARCH_CAP / 100 });
     clearPagesDone(progress, key);
     windows.push(key);
     progress.add(key);
@@ -189,7 +189,7 @@ async function drain(
   key: string,
   store: RunSink,
   progress: Set<string>,
-  maxPages?: number,
+  { maxPages, requireFullListing }: { maxPages?: number; requireFullListing?: boolean },
 ): Promise<{ capped: boolean; complete: boolean }> {
   const raw: any[] = [];
   let capped = false;
@@ -205,6 +205,7 @@ async function drain(
         key: 'workflow_runs',
         sink: raw,
         maxPages,
+        requireConsistentTotal: requireFullListing,
         startPage: lastPage + 1,
         onPage: (page) => {
           lastPage = page;
@@ -222,10 +223,34 @@ async function drain(
     failure = err;
   }
 
-  await store(raw.map(toRunRecord));
+  // A capped probe is not evidence about the leaf windows it will be split into.
+  if (requireFullListing) {
+    if (!capped && complete) await store(verifiedWindowRuns(raw, key));
+  } else {
+    await store(raw.map(toRunRecord));
+  }
   setPagesDone(progress, key, lastPage);
   if (failure) throw failure;
   return { capped, complete };
+}
+
+function verifiedWindowRuns(raw: any[], key: string): RunRecord[] {
+  const [start, end] = key.split('..');
+  const first = Date.parse(start);
+  const last = Date.parse(end.length === 10 ? `${end}T23:59:59Z` : end);
+  const attempts = new Set<string>();
+  return raw.map((row) => {
+    const created = typeof row?.created_at === 'string' ? Date.parse(row.created_at) : NaN;
+    if (!Number.isSafeInteger(row?.id) || row.id < 1 || !(created >= first && created <= last)) {
+      throw new Error(`cannot verify workflow run IDs: invalid run ID or timestamp outside ${key}`);
+    }
+    const attempt = `${row.id}:${row.run_attempt ?? 1}`;
+    if (attempts.has(attempt)) {
+      throw new Error(`cannot verify workflow run IDs: repeated workflow run attempt ${attempt} in ${key}`);
+    }
+    attempts.add(attempt);
+    return toRunRecord(row);
+  });
 }
 
 export async function captureMonth(ctx: Context, month: Month, opts: CaptureOptions = {}): Promise<WindowResult> {
