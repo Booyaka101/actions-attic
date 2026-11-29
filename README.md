@@ -170,7 +170,7 @@ ci: 44 runs, 41 success, 3 failure, flake rate 6.8% (peak 2026-08 at 9.7%)
 `pull` does the same for an archive the Action already wrote to a ref, so you never have to
 remember a refspec.
 
-## Will this repository lose anything on October 1?
+## What is past this repository's retention cutoff?
 
 `preflight` answers exactly that: it resolves the retention window (an explicit
 `--retention-days`, else the repository's own retention setting, else GitHub's 90-day
@@ -223,12 +223,25 @@ requests at a time, so `cli/cli`, created in 2019 with no runs left from before 
 only the commits the archive has not covered, so a populated attic makes preflight cheap and
 an empty one costs about what the backfill it recommends would.
 
+For a gate that compares workflow run IDs even when the totals match, use
+`actions-attic preflight <owner/repo> --verify-runs --fail-on-unarchived`. This lists all
+workflow runs GitHub still returns from before the cutoff and compares their IDs with the
+archive. It can use more API requests than the default count-based check. It errors rather
+than reporting a partial result if it runs out of request budget, receives inconsistent run
+pages, or hits GitHub's listing cap within a single second. On success, `--json` and the
+Action's `preflight-json` output include `"runComparison": "ids"`.
+
+This check covers run IDs visible to the token, not individual re-run attempts or runs
+GitHub has already deleted. Check runs and commit statuses still use the per-commit lookup
+described above.
+
 The Action runs it on a schedule with `mode: preflight`:
 
 ```yaml
       - uses: Booyaka101/actions-attic@v1
         with:
           mode: preflight
+          verify-runs: true
           fail-on-unarchived: true
 ```
 
@@ -421,6 +434,7 @@ fields `null`; nothing needs to be rewalked.
 | `ref` | `refs/attic/archive` | Where the archive lives. A bare name is treated as a branch, so `ref: my-archive` means `refs/heads/my-archive`. |
 | `branch` | none | Deprecated since 1.1.0. Still honoured, so upgrading never moves an existing archive. |
 | `mode` | `auto` | `auto` tops up new runs then continues the backfill; also `backfill`, `incremental`, `preflight`, `provenance` |
+| `verify-runs` | `false` | Preflight only: list and compare workflow run IDs even when counts match |
 | `backfill-months` | `14` | How far back to walk |
 | `max-requests` | `800` | `GITHUB_TOKEN` gets 1,000 requests/hour/repository, so 800 leaves headroom |
 | `max-pages` | `50` | Page ceiling for an incremental catch-up |
@@ -485,7 +499,7 @@ The JSONL is plain text, so `grep`, `jq` and `git log` work on it directly. That
   package built anywhere else reports its provenance as unreadable rather than guessing.
 - The 1,000-result search cap is worked around by halving the window, down to the second if a day needs it. Only more than 1,000 runs inside a single second is beyond reach; that warns and takes the 1,000 it can get.
 - The same goes for preflight's run count and GitHub's 2,500 cap on `total_count`. More than 2,500 runs inside a single second count as 2,500, with a warning that the number is a lower bound.
-- Below 2,500 runs, preflight looks month by month only when its total disagrees with the archive's. Runs the attic kept after GitHub deleted them could offset the same number of unarchived runs in another month and go unnoticed. Past 2,500 it always compares month by month.
+- Default preflight can miss unarchived runs when previously deleted runs offset them in the totals. Counting month by month reduces that risk but can still miss equal-count gaps within the same month. Use `--verify-runs` (Action: `verify-runs: true`) to compare run IDs instead.
 - Statuses need pull access. If the token cannot read them the run warns once and carries on with runs and checks.
 - A version whose publish date the registry does not report counts as due for deletion. The
   report says so on the row. Guessing the other way would mark an unknown run safe.

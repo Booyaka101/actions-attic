@@ -19359,6 +19359,16 @@ var BudgetExhausted = class extends Error {
     this.reason = reason;
   }
 };
+async function runReport(name, report) {
+  try {
+    return await report();
+  } catch (err) {
+    if (err instanceof BudgetExhausted) {
+      throw new Error(`${name} ran out of request budget (${err.reason}). Raise the request budget or retry later.`);
+    }
+    throw err;
+  }
+}
 var NetworkError = class extends Error {
   constructor(url, cause) {
     super(`could not reach ${url} (${describe(cause)}). Check your network or proxy settings.`);
@@ -19572,6 +19582,14 @@ var Api = class {
     for (let page = startPage; page <= lastPage; page++) {
       const { data } = await this.request(path, { params: { ...params, per_page: perPage, page } });
       const { items, total } = unwrap(data, key);
+      if (opts.requireConsistentTotal) {
+        if (total === null || !Number.isSafeInteger(total) || total < 0) {
+          throw new Error(`cannot verify ${path}: invalid total or missing ${key ?? "items"} array`);
+        }
+        if (page !== startPage && total !== totalCount2) {
+          throw new Error(`cannot verify ${path}: total changed from ${totalCount2} to ${total} while paginating`);
+        }
+      }
       if (page === startPage) totalCount2 = total ?? items.length;
       if (page === 1 && opts.onFirstPage && !opts.onFirstPage(totalCount2)) {
         all.push(...items);
@@ -19580,7 +19598,13 @@ var Api = class {
       }
       all.push(...items);
       opts.onPage?.(page, items);
-      if (items.length < perPage) return { items: all.slice(before), totalCount: totalCount2, complete: true, aborted: false };
+      if (items.length < perPage) {
+        const rows = all.length - before + (startPage - 1) * perPage;
+        if (opts.requireConsistentTotal && rows !== totalCount2) {
+          throw new Error(`cannot verify ${path}: returned ${rows} of ${totalCount2} rows`);
+        }
+        return { items: all.slice(before), totalCount: totalCount2, complete: true, aborted: false };
+      }
       if (opts.stop && await opts.stop(items, all))
         return { items: all.slice(before), totalCount: totalCount2, complete: false, aborted: false };
       if (page === lastPage) complete = false;
@@ -20218,21 +20242,21 @@ async function captureWindow(ctx, window, opts = {}) {
   const windows = [];
   let complete = true;
   try {
-    await walkWindow(ctx, window, store, windows, progress);
+    await walkWindow(ctx, window, store, windows, progress, opts.requireFullListing ?? false);
   } catch (err) {
     if (!(err instanceof BudgetExhausted)) throw err;
     complete = false;
   }
   return { runs, windows, complete, progress };
 }
-async function walkWindow(ctx, window, store, windows, progress) {
+async function walkWindow(ctx, window, store, windows, progress, requireFullListing) {
   const key = formatWindow(window);
   if (progress.has(key)) return;
   if (!progress.has(`${key}:split`)) {
-    const { capped, complete } = await drain(ctx, key, store, progress);
+    const { capped, complete } = await drain(ctx, key, store, progress, { requireFullListing });
     if (!capped) {
       if (!complete) {
-        ctx.warn(`stopped paginating ${key} early; it will resume on the next run`);
+        ctx.warn(`stopped paginating ${key} early${requireFullListing ? "" : "; it will resume on the next run"}`);
         throw new BudgetExhausted("page cap reached while walking a window");
       }
       clearPagesDone(progress, key);
@@ -20246,19 +20270,22 @@ async function walkWindow(ctx, window, store, windows, progress) {
   }
   const halves = splitWindow(window);
   if (!halves) {
+    if (requireFullListing) {
+      throw new Error(`cannot verify workflow run IDs: ${key} hits GitHub's 1,000-result cap in one second`);
+    }
     ctx.warn(
       `${key} has at least ${SEARCH_CAP} runs in one second; GitHub will not return more than ${SEARCH_CAP} for one search, so that second is capped`
     );
-    await drain(ctx, key, store, progress, SEARCH_CAP / 100);
+    await drain(ctx, key, store, progress, { maxPages: SEARCH_CAP / 100 });
     clearPagesDone(progress, key);
     windows.push(key);
     progress.add(key);
     return;
   }
-  for (const half of halves) await walkWindow(ctx, half, store, windows, progress);
+  for (const half of halves) await walkWindow(ctx, half, store, windows, progress, requireFullListing);
   progress.add(key);
 }
-async function drain(ctx, key, store, progress, maxPages) {
+async function drain(ctx, key, store, progress, { maxPages, requireFullListing }) {
   const raw = [];
   let capped = false;
   let lastPage = pagesDone(progress, key);
@@ -20272,6 +20299,7 @@ async function drain(ctx, key, store, progress, maxPages) {
         key: "workflow_runs",
         sink: raw,
         maxPages,
+        requireConsistentTotal: requireFullListing,
         startPage: lastPage + 1,
         onPage: (page) => {
           lastPage = page;
@@ -20288,10 +20316,32 @@ async function drain(ctx, key, store, progress, maxPages) {
     if (!(err instanceof BudgetExhausted)) throw err;
     failure = err;
   }
-  await store(raw.map(toRunRecord));
+  if (requireFullListing) {
+    if (!capped && complete) await store(verifiedWindowRuns(raw, key));
+  } else {
+    await store(raw.map(toRunRecord));
+  }
   setPagesDone(progress, key, lastPage);
   if (failure) throw failure;
   return { capped, complete };
+}
+function verifiedWindowRuns(raw, key) {
+  const [start, end] = key.split("..");
+  const first = Date.parse(start);
+  const last = Date.parse(end.length === 10 ? `${end}T23:59:59Z` : end);
+  const attempts = /* @__PURE__ */ new Set();
+  return raw.map((row) => {
+    const created = typeof row?.created_at === "string" ? Date.parse(row.created_at) : NaN;
+    if (!Number.isSafeInteger(row?.id) || row.id < 1 || !(created >= first && created <= last)) {
+      throw new Error(`cannot verify workflow run IDs: invalid run ID or timestamp outside ${key}`);
+    }
+    const attempt = `${row.id}:${row.run_attempt ?? 1}`;
+    if (attempts.has(attempt)) {
+      throw new Error(`cannot verify workflow run IDs: repeated workflow run attempt ${attempt} in ${key}`);
+    }
+    attempts.add(attempt);
+    return toRunRecord(row);
+  });
 }
 async function captureMonth(ctx, month, opts = {}) {
   return captureWindow(ctx, monthWindow(month), opts);
@@ -20425,9 +20475,9 @@ async function countRunsBefore(api, owner, repo, month, warn) {
   if (total < RUNS_COUNT_CAP) return total;
   return countRunsExact(api, owner, repo, { start: ACTIONS_EPOCH, end: toInstant(Date.parse(before) - 1e3) }, warn);
 }
-function outOfBudget(api) {
+function outOfBudget(api, verifyRuns = false) {
   return new Error(
-    `preflight ran out of request budget after ${api.requests} requests${api.exhaustReason() ? ` (${api.exhaustReason()})` : ""}. Raise --max-requests, or run \`actions-attic backfill\` first so preflight can count from the archive instead.`
+    `preflight ran out of request budget after ${api.requests} requests${api.exhaustReason() ? ` (${api.exhaustReason()})` : ""}. ` + (verifyRuns ? "Raise --max-requests to finish verifying run IDs." : "Raise --max-requests, or run `actions-attic backfill` first so preflight can count from the archive instead.")
   );
 }
 async function resolveRetention(opts) {
@@ -20482,7 +20532,7 @@ async function runPreflight(opts) {
   try {
     return await preflight(opts);
   } catch (err) {
-    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api);
+    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api, opts.verifyRuns);
     throw err;
   }
 }
@@ -20492,6 +20542,10 @@ async function preflight(opts) {
   const warn = opts.warn ?? (() => {
   });
   const { api, archive, owner, repo } = opts;
+  const target = `${owner}/${repo}`;
+  if (archive.manifest.repo.toLowerCase() !== target.toLowerCase()) {
+    throw new Error(`archive belongs to ${archive.manifest.repo}, not ${target}. Choose the matching archive or repository.`);
+  }
   const retention = await resolveRetention(opts);
   const { retentionDays, retentionSource, cutoffIso } = retention;
   const cutoffMonth = monthOf(cutoffIso);
@@ -20499,6 +20553,11 @@ async function preflight(opts) {
   const archived = { runs: 0, checks: 0, statuses: 0 };
   const archivedRunIds = /* @__PURE__ */ new Map();
   const pendingShas = /* @__PURE__ */ new Map();
+  const queueSha = (run2, month, done) => {
+    if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
+      pendingShas.set(run2.head_sha, month);
+    }
+  };
   const archiveMonths = archive.months().filter((m) => m <= cutoffMonth);
   for (const month of archiveMonths) {
     const ids = /* @__PURE__ */ new Set();
@@ -20506,9 +20565,7 @@ async function preflight(opts) {
     for (const run2 of await archive.read("runs", month)) {
       if (run2.created_at >= cutoffIso) continue;
       ids.add(run2.id);
-      if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
-        pendingShas.set(run2.head_sha, month);
-      }
+      queueSha(run2, month, done);
     }
     archivedRunIds.set(month, ids);
     archived.runs += ids.size;
@@ -20520,7 +20577,7 @@ async function preflight(opts) {
       if (!status.created_at || status.created_at < cutoffIso) archived.statuses++;
     }
   }
-  let atRiskRuns = await totalCount(api, owner, repo, `<${cutoffIso}`);
+  let atRiskRuns = opts.verifyRuns ? 0 : await totalCount(api, owner, repo, `<${cutoffIso}`);
   const capped = atRiskRuns >= RUNS_COUNT_CAP;
   const candidates = [...archiveMonths];
   if (retention.repoCreatedAt) candidates.push(monthOf(retention.repoCreatedAt));
@@ -20547,7 +20604,32 @@ async function preflight(opts) {
     return lo;
   };
   let unarchivedRuns = 0;
-  if (capped || atRiskRuns !== archived.runs) {
+  if (opts.verifyRuns) {
+    log("verifying workflow run IDs against the archive");
+    if (cutoffIso > ACTIONS_EPOCH) {
+      const end = toInstant(Date.parse(cutoffIso) - 1e3);
+      const seen = /* @__PURE__ */ new Set();
+      const res = await captureWindow(
+        ctx,
+        { start: ACTIONS_EPOCH, end },
+        {
+          requireFullListing: true,
+          store: async (batch) => {
+            for (const run2 of batch) {
+              if (seen.has(run2.id)) continue;
+              seen.add(run2.id);
+              const month = monthOf(run2.created_at);
+              if (archivedRunIds.get(month)?.has(run2.id)) continue;
+              unarchivedRuns++;
+              if (run2.head_sha) queueSha(run2, month, await archive.shasDone(month));
+            }
+          }
+        }
+      );
+      if (!res.complete) throw outOfBudget(api, true);
+      atRiskRuns = seen.size;
+    }
+  } else if (capped || atRiskRuns !== archived.runs) {
     if (capped) log(`GitHub stops counting at ${RUNS_COUNT_CAP.toLocaleString("en-US")}; counting runs month by month`);
     const preScope = firstMonth > oldest ? 0 : await countRunsBefore(api, owner, repo, firstMonth, warn);
     if (preScope > 0) {
@@ -20574,9 +20656,7 @@ async function preflight(opts) {
         if (run2.created_at >= cutoffIso || ids.has(run2.id)) continue;
         ids.add(run2.id);
         unarchivedRuns++;
-        if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
-          pendingShas.set(run2.head_sha, month);
-        }
+        queueSha(run2, month, done);
       }
     }
   }
@@ -20584,7 +20664,7 @@ async function preflight(opts) {
   if (pendingShas.size > 0) {
     log(`fetching checks/statuses for ${pendingShas.size} commit${pendingShas.size === 1 ? "" : "s"} not yet in the archive`);
     const res = await captureShas(ctx, [...pendingShas.keys()]);
-    if (!res.complete) throw outOfBudget(api);
+    if (!res.complete) throw outOfBudget(api, opts.verifyRuns);
     for (const check of res.checks) {
       const date = check.started_at ?? check.completed_at;
       if (date && date >= cutoffIso) continue;
@@ -20605,6 +20685,7 @@ async function preflight(opts) {
     total: unarchivedRuns + fresh.checks + fresh.statuses
   };
   return {
+    ...opts.verifyRuns ? { runComparison: "ids" } : {},
     retentionDays,
     retentionSource,
     cutoffIso,
@@ -20637,12 +20718,14 @@ function retentionLines(window, noun) {
     `from ${window.deletionDate}, ${noun} created before ${window.cutoffIso} are deleted`
   ];
 }
+var RUN_COMPARISON_NOTE = "Compared workflow run IDs visible to this token. Runs already deleted by GitHub cannot be verified.";
 function formatPreflight(result, nextCommand) {
   const lines = [
     ...retentionLines(result, "records"),
     `at risk: ${tally(result.atRisk)}`,
     `already archived: ${tally(result.archived)}`
   ];
+  if (result.runComparison === "ids") lines.push(RUN_COMPARISON_NOTE);
   if (result.unarchived.total > 0) {
     lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${nextCommand}`);
   } else {
@@ -21293,13 +21376,17 @@ function para(summary2, text) {
 }
 var esc = (value) => value.replace(/[&<>"]/g, (ch) => `&${{ "&": "amp", "<": "lt", ">": "gt", '"': "quot" }[ch]};`);
 async function run() {
+  const mode = input("mode", "auto");
+  const reportOnly = mode === "preflight" || mode === "provenance";
+  if (reportOnly) return runReport(mode, () => runMode(mode, reportOnly));
+  return runMode(mode, reportOnly);
+}
+async function runMode(mode, reportOnly) {
   const token = input("token", process.env.GITHUB_TOKEN ?? "");
   if (!token) {
     setFailed("no token available. Pass `token: ${{ github.token }}` or set GITHUB_TOKEN.");
     return;
   }
-  const mode = input("mode", "auto");
-  const reportOnly = mode === "preflight" || mode === "provenance";
   if (!reportOnly && !MODES.includes(mode)) {
     setFailed(`input "mode" must be one of ${MODES.join(", ")}, preflight, provenance, got "${mode}"`);
     return;
@@ -21416,6 +21503,7 @@ async function preflightRun(api, backend, owner, repo) {
     owner,
     repo,
     retentionDays,
+    verifyRuns: boolInput("verify-runs"),
     log: (m) => info(m),
     warn: (m) => warning(m)
   });
@@ -21512,7 +21600,7 @@ async function writeProvenanceSummary(result, requests, nextCommand) {
 }
 async function writePreflightSummary(result, requests) {
   const n4 = (value) => value.toLocaleString("en-US");
-  const verdict2 = result.unarchived.total > 0 ? `**${n4(result.unarchived.total)} records are not archived** and will be deleted once they age past the window.` : "Everything at risk is already in the attic.";
+  const verdict2 = result.unarchived.total > 0 ? `**${n4(result.unarchived.total)} records are not archived** and are older than the retention cutoff.` : "Everything at risk is already in the attic.";
   const summary2 = summary.addHeading("actions-attic preflight", 3);
   para(
     summary2,
@@ -21528,6 +21616,7 @@ async function writePreflightSummary(result, requests) {
     ["check runs", n4(result.atRisk.checks), n4(result.archived.checks), n4(result.unarchived.checks)],
     ["commit statuses", n4(result.atRisk.statuses), n4(result.archived.statuses), n4(result.unarchived.statuses)]
   ]);
+  if (result.runComparison === "ids") para(summary2, RUN_COMPARISON_NOTE);
   para(summary2, `${n4(requests)} API request${requests === 1 ? "" : "s"} used.`);
   await summary2.write();
 }

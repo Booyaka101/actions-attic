@@ -1,11 +1,12 @@
 /** GitHub Action entry point. */
 
 import * as core from '@actions/core';
-import { Api, BudgetExhausted, HttpError, NetworkError } from './api.js';
+import { Api, BudgetExhausted, HttpError, NetworkError, runReport } from './api.js';
 import { Archive } from './archive.js';
 import { RefBackend, normalizeRef } from './backend.js';
 import {
   type PreflightResult,
+  RUN_COMPARISON_NOTE,
   formatPreflight,
   resolveRetention,
   retentionPhrase,
@@ -62,14 +63,19 @@ const esc = (value: string): string =>
   value.replace(/[&<>"]/g, (ch) => `&${{ '&': 'amp', '<': 'lt', '>': 'gt', '"': 'quot' }[ch]};`);
 
 export async function run(): Promise<void> {
+  const mode = input('mode', 'auto');
+  const reportOnly = mode === 'preflight' || mode === 'provenance';
+  if (reportOnly) return runReport(mode, () => runMode(mode, reportOnly));
+  return runMode(mode, reportOnly);
+}
+
+async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   const token = input('token', process.env.GITHUB_TOKEN ?? '');
   if (!token) {
     core.setFailed('no token available. Pass `token: ${{ github.token }}` or set GITHUB_TOKEN.');
     return;
   }
 
-  const mode = input('mode', 'auto');
-  const reportOnly = mode === 'preflight' || mode === 'provenance';
   if (!reportOnly && !MODES.includes(mode as Mode)) {
     core.setFailed(`input "mode" must be one of ${MODES.join(', ')}, preflight, provenance, got "${mode}"`);
     return;
@@ -214,6 +220,7 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
     owner,
     repo,
     retentionDays,
+    verifyRuns: boolInput('verify-runs'),
     log: (m) => core.info(m),
     warn: (m) => core.warning(m),
   });
@@ -338,7 +345,7 @@ async function writePreflightSummary(result: PreflightResult, requests: number):
   const n = (value: number) => value.toLocaleString('en-US');
   const verdict =
     result.unarchived.total > 0
-      ? `**${n(result.unarchived.total)} records are not archived** and will be deleted once they age past the window.`
+      ? `**${n(result.unarchived.total)} records are not archived** and are older than the retention cutoff.`
       : 'Everything at risk is already in the attic.';
   const summary = core.summary.addHeading('actions-attic preflight', 3);
   para(
@@ -356,6 +363,7 @@ async function writePreflightSummary(result: PreflightResult, requests: number):
     ['check runs', n(result.atRisk.checks), n(result.archived.checks), n(result.unarchived.checks)],
     ['commit statuses', n(result.atRisk.statuses), n(result.archived.statuses), n(result.unarchived.statuses)],
   ]);
+  if (result.runComparison === 'ids') para(summary, RUN_COMPARISON_NOTE);
   para(summary, `${n(requests)} API request${requests === 1 ? '' : 's'} used.`);
   await summary.write();
 }

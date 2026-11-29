@@ -3,7 +3,7 @@
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
-import { Api, BudgetExhausted, HttpError, NetworkError } from './api.js';
+import { Api, BudgetExhausted, HttpError, NetworkError, runReport } from './api.js';
 import { Archive, type RunRecord } from './archive.js';
 import { FsBackend, RefBackend, normalizeRef } from './backend.js';
 import { computeFlake, formatFlake } from './flake.js';
@@ -38,7 +38,7 @@ COMMANDS
   backfill <owner/repo>      Walk history backwards only
   incremental <owner/repo>   Append new runs only
   pull <owner/repo>          Copy an archive ref down into a local directory
-  preflight <owner/repo>     What the 2026-10-01 retention change will delete, and what is archived
+  preflight <owner/repo>     What is past the retention cutoff, and what is archived
   provenance <package>       Which npm versions point signed provenance at a run, and is it archived
   show-run <id>              Print the archived record for one run id
   build                      Build a SQLite index over the archive
@@ -61,6 +61,7 @@ FETCH OPTIONS (sync, backfill, incremental)
 
 PREFLIGHT OPTIONS
   --retention-days <n>       Override the retention window instead of reading it from the API
+  --verify-runs             List and compare workflow run IDs even when counts match
   --fail-on-unarchived       Exit 1 when anything at risk is not archived yet
   --archive <dir>            Compare against a local archive directory instead of the archive ref
 
@@ -356,6 +357,8 @@ async function cmdPull(args: Args): Promise<number> {
  */
 async function cmdPreflight(args: Args): Promise<number> {
   const { owner, repo } = requireRepo(args);
+  const verifyRuns = args.flags.get('verify-runs');
+  if (typeof verifyRuns === 'string') throw new UsageError('--verify-runs does not take a value');
   const retentionRaw = args.flags.get('retention-days');
   const retentionDays = retentionRaw === undefined ? null : int(args, 'retention-days', 90, 1, 3650);
   const api = githubApi(args, resolveToken(args));
@@ -382,6 +385,7 @@ async function cmdPreflight(args: Args): Promise<number> {
     owner,
     repo,
     retentionDays,
+    verifyRuns,
     log: (m) => process.stderr.write(`${m}\n`),
     warn: (m) => process.stderr.write(`warning: ${m}\n`),
   });
@@ -691,9 +695,9 @@ export async function main(argv: string[]): Promise<number> {
     case 'pull':
       return cmdPull(args);
     case 'preflight':
-      return cmdPreflight(args);
+      return runReport('preflight', () => cmdPreflight(args));
     case 'provenance':
-      return cmdProvenance(args);
+      return runReport('provenance', () => cmdProvenance(args));
     case 'show-run':
       return cmdShowRun(args);
     case 'build':

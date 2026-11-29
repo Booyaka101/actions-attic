@@ -4,8 +4,8 @@
  *
  * Runs are counted from the runs endpoint's `total_count`, which is exact below
  * RUNS_COUNT_CAP. A count at the cap is split into smaller windows until each
- * one reads below it, so a busy repository costs a few more requests but the
- * number stays exact. Checks and statuses have no counting endpoint, so they
+ * one reads below it. Run ID verification instead lists the visible runs.
+ * Checks and statuses have no counting endpoint, so they
  * are read from the archive, plus a per-commit fetch for only the commits the
  * archive has not covered. A populated archive makes preflight cheap; an empty
  * one costs roughly what the backfill it recommends would.
@@ -72,9 +72,13 @@ export interface RetentionWindow {
 export interface PreflightOptions extends RetentionOptions {
   api: Api;
   archive: Archive;
+  /** Compare the complete visible run listing by ID instead of trusting equal counts. */
+  verifyRuns?: boolean;
 }
 
 export interface PreflightResult extends Omit<RetentionWindow, 'repoCreatedAt'> {
+  /** Present when runs were listed and compared by ID rather than counted. */
+  runComparison?: 'ids';
   atRisk: Tally;
   archived: Tally;
   unarchived: Tally & { total: number };
@@ -128,11 +132,13 @@ async function countRunsBefore(
   return countRunsExact(api, owner, repo, { start: ACTIONS_EPOCH, end: toInstant(Date.parse(before) - 1000) }, warn);
 }
 
-function outOfBudget(api: Api): Error {
+function outOfBudget(api: Api, verifyRuns = false): Error {
   return new Error(
     `preflight ran out of request budget after ${api.requests} requests` +
       `${api.exhaustReason() ? ` (${api.exhaustReason()})` : ''}. ` +
-      'Raise --max-requests, or run `actions-attic backfill` first so preflight can count from the archive instead.',
+      (verifyRuns
+        ? 'Raise --max-requests to finish verifying run IDs.'
+        : 'Raise --max-requests, or run `actions-attic backfill` first so preflight can count from the archive instead.'),
   );
 }
 
@@ -205,7 +211,7 @@ export async function runPreflight(opts: PreflightOptions): Promise<PreflightRes
   } catch (err) {
     // Unlike sync, preflight keeps no checkpoint, so a budget stop is an error
     // with advice rather than a "resume later".
-    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api);
+    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api, opts.verifyRuns);
     throw err;
   }
 }
@@ -214,6 +220,10 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   const log = opts.log ?? (() => {});
   const warn = opts.warn ?? (() => {});
   const { api, archive, owner, repo } = opts;
+  const target = `${owner}/${repo}`;
+  if (archive.manifest.repo.toLowerCase() !== target.toLowerCase()) {
+    throw new Error(`archive belongs to ${archive.manifest.repo}, not ${target}. Choose the matching archive or repository.`);
+  }
 
   const retention = await resolveRetention(opts);
   const { retentionDays, retentionSource, cutoffIso } = retention;
@@ -226,6 +236,11 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   const archived: Tally = { runs: 0, checks: 0, statuses: 0 };
   const archivedRunIds = new Map<Month, Set<number>>();
   const pendingShas = new Map<string, Month>();
+  const queueSha = (run: RunRecord, month: Month, done: Set<string>): void => {
+    if (run.head_sha && !done.has(run.head_sha) && !pendingShas.has(run.head_sha)) {
+      pendingShas.set(run.head_sha, month);
+    }
+  };
   const archiveMonths = archive.months().filter((m) => m <= cutoffMonth);
   for (const month of archiveMonths) {
     const ids = new Set<number>();
@@ -233,9 +248,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
     for (const run of await archive.read<RunRecord>('runs', month)) {
       if (run.created_at >= cutoffIso) continue;
       ids.add(run.id);
-      if (run.head_sha && !done.has(run.head_sha) && !pendingShas.has(run.head_sha)) {
-        pendingShas.set(run.head_sha, month);
-      }
+      queueSha(run, month, done);
     }
     archivedRunIds.set(month, ids);
     archived.runs += ids.size;
@@ -252,7 +265,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   // it is the only request. Otherwise one count per month localizes the gap and
   // only the mismatched months pay for a full listing. The skips further down
   // apply only past the cap, so uncapped requests stay exactly what 1.4.0 made.
-  let atRiskRuns = await totalCount(api, owner, repo, `<${cutoffIso}`);
+  let atRiskRuns = opts.verifyRuns ? 0 : await totalCount(api, owner, repo, `<${cutoffIso}`);
   const capped = atRiskRuns >= RUNS_COUNT_CAP;
 
   const candidates = [...archiveMonths];
@@ -287,7 +300,32 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   };
 
   let unarchivedRuns = 0;
-  if (capped || atRiskRuns !== archived.runs) {
+  if (opts.verifyRuns) {
+    log('verifying workflow run IDs against the archive');
+    if (cutoffIso > ACTIONS_EPOCH) {
+      const end = toInstant(Date.parse(cutoffIso) - 1000);
+      const seen = new Set<number>();
+      const res = await captureWindow(
+        ctx,
+        { start: ACTIONS_EPOCH, end },
+        {
+          requireFullListing: true,
+          store: async (batch) => {
+            for (const run of batch) {
+              if (seen.has(run.id)) continue;
+              seen.add(run.id);
+              const month = monthOf(run.created_at);
+              if (archivedRunIds.get(month)?.has(run.id)) continue;
+              unarchivedRuns++;
+              if (run.head_sha) queueSha(run, month, await archive.shasDone(month));
+            }
+          },
+        },
+      );
+      if (!res.complete) throw outOfBudget(api, true);
+      atRiskRuns = seen.size;
+    }
+  } else if (capped || atRiskRuns !== archived.runs) {
     if (capped) log(`GitHub stops counting at ${RUNS_COUNT_CAP.toLocaleString('en-US')}; counting runs month by month`);
     // Clamped to ACTIONS_EPOCH, there is nothing older to count.
     const preScope = firstMonth > oldest ? 0 : await countRunsBefore(api, owner, repo, firstMonth, warn);
@@ -323,9 +361,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
         if (run.created_at >= cutoffIso || ids.has(run.id)) continue;
         ids.add(run.id); // a re-attempted run appears once per attempt in the listing
         unarchivedRuns++;
-        if (run.head_sha && !done.has(run.head_sha) && !pendingShas.has(run.head_sha)) {
-          pendingShas.set(run.head_sha, month);
-        }
+        queueSha(run, month, done);
       }
     }
   }
@@ -335,7 +371,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
   if (pendingShas.size > 0) {
     log(`fetching checks/statuses for ${pendingShas.size} commit${pendingShas.size === 1 ? '' : 's'} not yet in the archive`);
     const res = await captureShas(ctx, [...pendingShas.keys()]);
-    if (!res.complete) throw outOfBudget(api);
+    if (!res.complete) throw outOfBudget(api, opts.verifyRuns);
     for (const check of res.checks) {
       const date = check.started_at ?? check.completed_at;
       if (date && date >= cutoffIso) continue;
@@ -357,6 +393,7 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
     total: unarchivedRuns + fresh.checks + fresh.statuses,
   };
   return {
+    ...(opts.verifyRuns ? { runComparison: 'ids' as const } : {}),
     retentionDays,
     retentionSource,
     cutoffIso,
@@ -398,6 +435,9 @@ export function retentionLines(window: Omit<RetentionWindow, 'repoCreatedAt'>, n
   ];
 }
 
+export const RUN_COMPARISON_NOTE =
+  'Compared workflow run IDs visible to this token. Runs already deleted by GitHub cannot be verified.';
+
 /** Plain-text report. `nextCommand` is what to run when something is unarchived. */
 export function formatPreflight(result: PreflightResult, nextCommand: string): string {
   const lines = [
@@ -405,6 +445,7 @@ export function formatPreflight(result: PreflightResult, nextCommand: string): s
     `at risk: ${tally(result.atRisk)}`,
     `already archived: ${tally(result.archived)}`,
   ];
+  if (result.runComparison === 'ids') lines.push(RUN_COMPARISON_NOTE);
   if (result.unarchived.total > 0) {
     lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${nextCommand}`);
   } else {

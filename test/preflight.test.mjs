@@ -45,6 +45,7 @@ function github({
   countCap = Infinity,
   // An open-ended count that lags the per-window ones, which GitHub does briefly.
   openEndedLag = 0,
+  listPage = (body) => body,
 } = {}) {
   const calls = [];
   const fetchImpl = async (url) => {
@@ -59,10 +60,11 @@ function github({
       const lag = created?.startsWith('<') ? openEndedLag : 0;
       const per = Number(u.searchParams.get('per_page') ?? '100');
       const page = Number(u.searchParams.get('page') ?? '1');
-      return respond(200, {
+      const body = {
         total_count: Math.max(0, Math.min(match.length, countCap) - lag),
         workflow_runs: match.slice((page - 1) * per, page * per),
-      });
+      };
+      return respond(200, per === 1 ? body : listPage(body, page));
     }
     let m = /^\/repos\/acme\/widget\/commits\/([^/]+)\/check-runs$/.exec(u.pathname);
     if (m) {
@@ -103,6 +105,7 @@ async function preflight({
   log = quiet,
   warn = quiet,
   maxRequests = 500,
+  verifyRuns = false,
   ...gh
 } = {}) {
   const { fetchImpl, calls } = github(gh);
@@ -114,12 +117,94 @@ async function preflight({
     owner: 'acme',
     repo: 'widget',
     retentionDays,
+    verifyRuns,
     now,
     log,
     warn,
   });
   return { result, calls, api };
 }
+
+test('run verification compares IDs even when the totals match in the same month', async () => {
+  const kept = run(1, '2026-05-01T00:00:00Z');
+  const deleted = run(2, '2026-05-02T00:00:00Z');
+  const missing = run(3, '2026-05-03T00:00:00Z');
+  const gh = {
+    runs: [kept, missing, { ...missing, run_attempt: 2 }, run(4, CUTOFF_90)],
+    openEndedLag: 1, // The duplicate attempt makes the mock's raw count one higher.
+    files: {
+      'runs/2026-05.jsonl': jsonl([kept, deleted]),
+      'shas/2026-05.txt': 'sha1\nsha2\n',
+    },
+    checksBySha: { sha3: [{ id: 9, started_at: missing.created_at }] },
+  };
+  const fast = await preflight(gh);
+  assert.equal(fast.result.unarchived.total, 0);
+  assert.equal(fast.result.runComparison, undefined);
+  assert.equal(fast.calls.length, 3);
+
+  const { result } = await preflight({ ...gh, verifyRuns: true });
+  assert.equal(result.atRisk.runs, 2);
+  assert.equal(result.archived.runs, 1);
+  assert.deepEqual(result.unarchived, { runs: 1, checks: 1, statuses: 0, total: 2 });
+  assert.match(formatPreflight(result, 'backfill'), /Compared workflow run IDs visible to this token/);
+});
+
+test('run verification includes runs older than the repository creation date', async () => {
+  const { result } = await preflight({
+    verifyRuns: true,
+    repoCreated: '2026-05-01T00:00:00Z',
+    runs: [run(1, '2026-04-01T00:00:00Z', '')],
+  });
+  assert.equal(result.unarchived.runs, 1);
+});
+
+test('run verification counts each run once when a capped search splits', async () => {
+  const runs = Array.from({ length: 1001 }, (_, i) =>
+    run(i + 1, i < 600 ? '2026-04-03T00:00:00Z' : '2026-05-08T00:00:00Z', ''),
+  );
+  const { result } = await preflight({ verifyRuns: true, runs });
+  assert.equal(result.atRisk.runs, 1001);
+  assert.equal(result.unarchived.runs, 1001);
+});
+
+test('run verification refuses to report results when a listing is incomplete', async () => {
+  const created = '2026-05-01T00:00:00Z';
+  await assert.rejects(
+    preflight({ verifyRuns: true, runs: Array.from({ length: 1001 }, (_, i) => run(i + 1, created)) }),
+    /cannot verify workflow run IDs.*1,000/i,
+  );
+  await assert.rejects(
+    preflight({ verifyRuns: true, maxRequests: 3, runs: Array.from({ length: 101 }, (_, i) => run(i + 1, created)) }),
+    /preflight ran out of request budget.*Raise --max-requests to finish verifying run IDs/,
+  );
+});
+
+test('run verification rejects inconsistent GitHub listings', async (t) => {
+  const created = '2026-05-01T00:00:00Z';
+  const runs = Array.from({ length: 101 }, (_, i) => run(i + 1, created, ''));
+  const cases = [
+    ['missing list', () => ({ total_count: 101 }), /invalid total or missing workflow_runs array/],
+    ['short page', (body, page) => page === 2 ? { ...body, workflow_runs: [] } : body, /returned 100 of 101/],
+    ['changing total', (body, page) => page === 2 ? { ...body, total_count: 100 } : body, /total changed/],
+    ['repeated attempt', (body, page) => page === 2 ? { ...body, workflow_runs: [runs[0]] } : body, /repeated workflow run attempt/],
+    ['out-of-window timestamp', (body, page) => page === 2
+      ? { ...body, workflow_runs: [run(101, CUTOFF_90, '')] }
+      : body, /timestamp outside/],
+  ];
+  for (const [name, listPage, error] of cases) {
+    await t.test(name, () => assert.rejects(preflight({ runs, listPage, verifyRuns: true }), error));
+  }
+});
+
+test('preflight rejects an archive from a different repository', async () => {
+  await assert.rejects(
+    preflight({ verifyRuns: true, files: { 'manifest.json': JSON.stringify({ repo: 'acme/other' }) } }),
+    /archive belongs to acme\/other, not acme\/widget/,
+  );
+  const { result } = await preflight({ files: { 'manifest.json': JSON.stringify({ repo: 'Acme/Widget' }) } });
+  assert.equal(result.unarchived.total, 0);
+});
 
 test('the API value wins when no flag is given, including a 400-day window', async () => {
   const { result } = await preflight({ retention: { days: 400, maximum_allowed_days: 400 } });
@@ -489,12 +574,12 @@ const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const BIN = join(root, 'bin', 'actions-attic.mjs');
 
 /** Serve the same mock GitHub over real HTTP for the CLI's --api flag. */
-async function serve(gh) {
+async function serve(gh, { refSha = null } = {}) {
   const { fetchImpl } = github(gh);
   const server = createServer(async (req, res) => {
     if (/^\/repos\/acme\/widget\/git\/ref\//.test(req.url)) {
-      res.writeHead(404, { 'content-type': 'application/json' });
-      res.end('{"message":"Not Found"}');
+      res.writeHead(refSha ? 200 : 404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify(refSha ? { object: { sha: refSha } } : { message: 'Not Found' }));
       return;
     }
     try {
@@ -592,6 +677,37 @@ test('--json prints only the structured result', async () => {
   } finally {
     await server.close();
     await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('--verify-runs finds an equal-count gap and fails the CLI gate', async () => {
+  const server = await serve({ runs: [run(1, '2026-01-05T00:00:00Z', '')] });
+  const dir = await writeArchiveDir({ 'runs/2026-01.jsonl': jsonl([run(2, '2026-01-05T00:00:00Z', '')]) });
+  try {
+    const args = ['--archive', dir, '--json', '--fail-on-unarchived'];
+    const fast = await atticPreflight(args, server.url);
+    assert.equal(fast.code, 0, fast.stderr);
+    const verified = await atticPreflight([...args, '--verify-runs'], server.url);
+    assert.equal(verified.code, 1, verified.stderr);
+    const result = JSON.parse(verified.stdout);
+    assert.equal(result.runComparison, 'ids');
+    assert.equal(result.unarchived.runs, 1);
+  } finally {
+    await server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the preflight CLI fails if its budget runs out while opening the archive ref', async () => {
+  const server = await serve({}, { refSha: 'existing' });
+  try {
+    const res = await atticPreflight(['--max-requests', '1', '--verify-runs', '--fail-on-unarchived', '--json'], server.url);
+    assert.equal(res.code, 1, res.stderr);
+    assert.equal(res.stdout, '');
+    assert.match(res.stderr, /preflight ran out of request budget/);
+    assert.doesNotMatch(res.stderr, /checkpoint/);
+  } finally {
+    await server.close();
   }
 });
 
