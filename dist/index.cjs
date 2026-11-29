@@ -20218,21 +20218,21 @@ async function captureWindow(ctx, window, opts = {}) {
   const windows = [];
   let complete = true;
   try {
-    await walkWindow(ctx, window, store, windows, progress);
+    await walkWindow(ctx, window, store, windows, progress, opts.requireFullListing ?? false);
   } catch (err) {
     if (!(err instanceof BudgetExhausted)) throw err;
     complete = false;
   }
   return { runs, windows, complete, progress };
 }
-async function walkWindow(ctx, window, store, windows, progress) {
+async function walkWindow(ctx, window, store, windows, progress, requireFullListing) {
   const key = formatWindow(window);
   if (progress.has(key)) return;
   if (!progress.has(`${key}:split`)) {
     const { capped, complete } = await drain(ctx, key, store, progress);
     if (!capped) {
       if (!complete) {
-        ctx.warn(`stopped paginating ${key} early; it will resume on the next run`);
+        ctx.warn(`stopped paginating ${key} early${requireFullListing ? "" : "; it will resume on the next run"}`);
         throw new BudgetExhausted("page cap reached while walking a window");
       }
       clearPagesDone(progress, key);
@@ -20246,6 +20246,9 @@ async function walkWindow(ctx, window, store, windows, progress) {
   }
   const halves = splitWindow(window);
   if (!halves) {
+    if (requireFullListing) {
+      throw new Error(`cannot verify workflow run IDs: ${key} hits GitHub's 1,000-result cap in one second`);
+    }
     ctx.warn(
       `${key} has at least ${SEARCH_CAP} runs in one second; GitHub will not return more than ${SEARCH_CAP} for one search, so that second is capped`
     );
@@ -20255,7 +20258,7 @@ async function walkWindow(ctx, window, store, windows, progress) {
     progress.add(key);
     return;
   }
-  for (const half of halves) await walkWindow(ctx, half, store, windows, progress);
+  for (const half of halves) await walkWindow(ctx, half, store, windows, progress, requireFullListing);
   progress.add(key);
 }
 async function drain(ctx, key, store, progress, maxPages) {
@@ -20425,9 +20428,9 @@ async function countRunsBefore(api, owner, repo, month, warn) {
   if (total < RUNS_COUNT_CAP) return total;
   return countRunsExact(api, owner, repo, { start: ACTIONS_EPOCH, end: toInstant(Date.parse(before) - 1e3) }, warn);
 }
-function outOfBudget(api) {
+function outOfBudget(api, verifyRuns = false) {
   return new Error(
-    `preflight ran out of request budget after ${api.requests} requests${api.exhaustReason() ? ` (${api.exhaustReason()})` : ""}. Raise --max-requests, or run \`actions-attic backfill\` first so preflight can count from the archive instead.`
+    `preflight ran out of request budget after ${api.requests} requests${api.exhaustReason() ? ` (${api.exhaustReason()})` : ""}. ` + (verifyRuns ? "Raise --max-requests to finish verifying run IDs." : "Raise --max-requests, or run `actions-attic backfill` first so preflight can count from the archive instead.")
   );
 }
 async function resolveRetention(opts) {
@@ -20482,7 +20485,7 @@ async function runPreflight(opts) {
   try {
     return await preflight(opts);
   } catch (err) {
-    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api);
+    if (err instanceof BudgetExhausted) throw outOfBudget(opts.api, opts.verifyRuns);
     throw err;
   }
 }
@@ -20499,6 +20502,11 @@ async function preflight(opts) {
   const archived = { runs: 0, checks: 0, statuses: 0 };
   const archivedRunIds = /* @__PURE__ */ new Map();
   const pendingShas = /* @__PURE__ */ new Map();
+  const queueSha = (run2, month, done) => {
+    if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
+      pendingShas.set(run2.head_sha, month);
+    }
+  };
   const archiveMonths = archive.months().filter((m) => m <= cutoffMonth);
   for (const month of archiveMonths) {
     const ids = /* @__PURE__ */ new Set();
@@ -20506,9 +20514,7 @@ async function preflight(opts) {
     for (const run2 of await archive.read("runs", month)) {
       if (run2.created_at >= cutoffIso) continue;
       ids.add(run2.id);
-      if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
-        pendingShas.set(run2.head_sha, month);
-      }
+      queueSha(run2, month, done);
     }
     archivedRunIds.set(month, ids);
     archived.runs += ids.size;
@@ -20520,7 +20526,7 @@ async function preflight(opts) {
       if (!status.created_at || status.created_at < cutoffIso) archived.statuses++;
     }
   }
-  let atRiskRuns = await totalCount(api, owner, repo, `<${cutoffIso}`);
+  let atRiskRuns = opts.verifyRuns ? 0 : await totalCount(api, owner, repo, `<${cutoffIso}`);
   const capped = atRiskRuns >= RUNS_COUNT_CAP;
   const candidates = [...archiveMonths];
   if (retention.repoCreatedAt) candidates.push(monthOf(retention.repoCreatedAt));
@@ -20547,7 +20553,32 @@ async function preflight(opts) {
     return lo;
   };
   let unarchivedRuns = 0;
-  if (capped || atRiskRuns !== archived.runs) {
+  if (opts.verifyRuns) {
+    log("verifying workflow run IDs against the archive");
+    if (cutoffIso > ACTIONS_EPOCH) {
+      const end = toInstant(Date.parse(cutoffIso) - 1e3);
+      const seen = /* @__PURE__ */ new Set();
+      const res = await captureWindow(
+        ctx,
+        { start: ACTIONS_EPOCH, end },
+        {
+          requireFullListing: true,
+          store: async (batch) => {
+            for (const run2 of batch) {
+              if (run2.created_at >= cutoffIso || seen.has(run2.id)) continue;
+              seen.add(run2.id);
+              const month = monthOf(run2.created_at);
+              if (archivedRunIds.get(month)?.has(run2.id)) continue;
+              unarchivedRuns++;
+              if (run2.head_sha) queueSha(run2, month, await archive.shasDone(month));
+            }
+          }
+        }
+      );
+      if (!res.complete) throw outOfBudget(api, true);
+      atRiskRuns = seen.size;
+    }
+  } else if (capped || atRiskRuns !== archived.runs) {
     if (capped) log(`GitHub stops counting at ${RUNS_COUNT_CAP.toLocaleString("en-US")}; counting runs month by month`);
     const preScope = firstMonth > oldest ? 0 : await countRunsBefore(api, owner, repo, firstMonth, warn);
     if (preScope > 0) {
@@ -20574,9 +20605,7 @@ async function preflight(opts) {
         if (run2.created_at >= cutoffIso || ids.has(run2.id)) continue;
         ids.add(run2.id);
         unarchivedRuns++;
-        if (run2.head_sha && !done.has(run2.head_sha) && !pendingShas.has(run2.head_sha)) {
-          pendingShas.set(run2.head_sha, month);
-        }
+        queueSha(run2, month, done);
       }
     }
   }
@@ -20584,7 +20613,7 @@ async function preflight(opts) {
   if (pendingShas.size > 0) {
     log(`fetching checks/statuses for ${pendingShas.size} commit${pendingShas.size === 1 ? "" : "s"} not yet in the archive`);
     const res = await captureShas(ctx, [...pendingShas.keys()]);
-    if (!res.complete) throw outOfBudget(api);
+    if (!res.complete) throw outOfBudget(api, opts.verifyRuns);
     for (const check of res.checks) {
       const date = check.started_at ?? check.completed_at;
       if (date && date >= cutoffIso) continue;
@@ -21416,6 +21445,7 @@ async function preflightRun(api, backend, owner, repo) {
     owner,
     repo,
     retentionDays,
+    verifyRuns: boolInput("verify-runs"),
     log: (m) => info(m),
     warn: (m) => warning(m)
   });

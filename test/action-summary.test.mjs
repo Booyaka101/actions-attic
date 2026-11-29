@@ -252,11 +252,12 @@ test('the preflight summary counts what is at risk and agrees with its own windo
   const gh = await serve(makeGitHub({ runs }).fetchImpl);
   try {
     const { code, stdout, summary, outputs } = await runAction(
-      { token: 't', mode: 'preflight', 'retention-days': '1' },
+      { token: 't', mode: 'preflight', 'retention-days': '1', 'verify-runs': 'true' },
       { GITHUB_API_URL: gh.url },
     );
 
     assert.equal(code, 0, `a report without fail-on-unarchived never fails the step:\n${stdout}`);
+    assert.match(stdout, /verifying workflow run IDs against the archive/);
     assertRenderable(summary);
     assert.match(summary, /Retention window: 1 day \(--retention-days\)\./);
     assert.match(summary, /\*\*12 records are not archived\*\*/);

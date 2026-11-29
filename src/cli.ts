@@ -61,6 +61,7 @@ FETCH OPTIONS (sync, backfill, incremental)
 
 PREFLIGHT OPTIONS
   --retention-days <n>       Override the retention window instead of reading it from the API
+  --verify-runs             List and compare workflow run IDs even when counts match
   --fail-on-unarchived       Exit 1 when anything at risk is not archived yet
   --archive <dir>            Compare against a local archive directory instead of the archive ref
 
@@ -356,6 +357,8 @@ async function cmdPull(args: Args): Promise<number> {
  */
 async function cmdPreflight(args: Args): Promise<number> {
   const { owner, repo } = requireRepo(args);
+  const verifyRuns = args.flags.get('verify-runs');
+  if (typeof verifyRuns === 'string') throw new UsageError('--verify-runs does not take a value');
   const retentionRaw = args.flags.get('retention-days');
   const retentionDays = retentionRaw === undefined ? null : int(args, 'retention-days', 90, 1, 3650);
   const api = githubApi(args, resolveToken(args));
@@ -382,6 +385,7 @@ async function cmdPreflight(args: Args): Promise<number> {
     owner,
     repo,
     retentionDays,
+    verifyRuns,
     log: (m) => process.stderr.write(`${m}\n`),
     warn: (m) => process.stderr.write(`warning: ${m}\n`),
   });

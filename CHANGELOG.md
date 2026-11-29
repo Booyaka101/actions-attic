@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Preflight can compare visible workflow run IDs with the archive via `--verify-runs`
+  (Action: `verify-runs: true`). This catches missing runs hidden by matching totals.
+  The default count-based check is unchanged.
+
 ## 1.4.1 - 2026-09-29
 
 ### Fixed

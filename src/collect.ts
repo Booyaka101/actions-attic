@@ -100,6 +100,8 @@ export interface CaptureOptions {
   progress?: Set<string>;
   /** Called with each window's runs before that window is checkpointed. */
   store?: RunSink;
+  /** Reject an irreducibly capped window instead of returning a partial listing. */
+  requireFullListing?: boolean;
 }
 
 /**
@@ -119,7 +121,7 @@ export async function captureWindow(ctx: Context, window: Window, opts: CaptureO
   const windows: string[] = [];
   let complete = true;
   try {
-    await walkWindow(ctx, window, store, windows, progress);
+    await walkWindow(ctx, window, store, windows, progress, opts.requireFullListing ?? false);
   } catch (err) {
     if (!(err instanceof BudgetExhausted)) throw err;
     complete = false;
@@ -133,6 +135,7 @@ async function walkWindow(
   store: RunSink,
   windows: string[],
   progress: Set<string>,
+  requireFullListing: boolean,
 ): Promise<void> {
   const key = formatWindow(window);
   if (progress.has(key)) return; // already captured by an earlier invocation
@@ -141,7 +144,7 @@ async function walkWindow(
     const { capped, complete } = await drain(ctx, key, store, progress);
     if (!capped) {
       if (!complete) {
-        ctx.warn(`stopped paginating ${key} early; it will resume on the next run`);
+        ctx.warn(`stopped paginating ${key} early${requireFullListing ? '' : '; it will resume on the next run'}`);
         throw new BudgetExhausted('page cap reached while walking a window');
       }
       clearPagesDone(progress, key);
@@ -156,6 +159,9 @@ async function walkWindow(
 
   const halves = splitWindow(window);
   if (!halves) {
+    if (requireFullListing) {
+      throw new Error(`cannot verify workflow run IDs: ${key} hits GitHub's 1,000-result cap in one second`);
+    }
     ctx.warn(
       `${key} has at least ${SEARCH_CAP} runs in one second; ` +
         `GitHub will not return more than ${SEARCH_CAP} for one search, so that second is capped`,
@@ -167,7 +173,7 @@ async function walkWindow(
     progress.add(key);
     return;
   }
-  for (const half of halves) await walkWindow(ctx, half, store, windows, progress);
+  for (const half of halves) await walkWindow(ctx, half, store, windows, progress, requireFullListing);
   progress.add(key);
 }
 

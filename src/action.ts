@@ -214,6 +214,7 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
     owner,
     repo,
     retentionDays,
+    verifyRuns: boolInput('verify-runs'),
     log: (m) => core.info(m),
     warn: (m) => core.warning(m),
   });

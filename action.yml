@@ -30,6 +30,10 @@ inputs:
     description: 'Preflight and provenance: fail the step when at-risk records are not archived yet.'
     required: false
     default: 'false'
+  verify-runs:
+    description: 'Preflight only: list and compare workflow run IDs even when counts match.'
+    required: false
+    default: 'false'
   package:
     description: 'Provenance only: the npm package whose published provenance names workflow runs.'
     required: false
