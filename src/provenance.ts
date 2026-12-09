@@ -188,11 +188,17 @@ const NAME_RE = /^(?:@[^/\s@]+\/)?[^/\s@]+$/;
 /** PEP 508 distribution name rules, disallowing path traversal. */
 const PYPI_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 
-export function assertPackageName(name: string): string {
-  if (!NAME_RE.test(name) || name.startsWith('.') || name.startsWith('_') || name.includes('..')) {
-    throw new RegistryError(`"${name}" is not a valid npm package name`, '', null);
-  }
+function assertValidName(name: string, valid: boolean, label: string): string {
+  if (!valid) throw new RegistryError(`"${name}" is not a valid ${label} package name`, '', null);
   return name;
+}
+
+export function assertPackageName(name: string): string {
+  return assertValidName(
+    name,
+    NAME_RE.test(name) && !name.startsWith('.') && !name.startsWith('_') && !name.includes('..'),
+    'npm',
+  );
 }
 
 /** PEP 503 project name normalization: lowercase and collapse runs of [-_.] to '-'. */
@@ -201,26 +207,29 @@ export function normalizePypiName(name: string): string {
 }
 
 export function assertPypiPackageName(name: string): string {
-  if (!PYPI_NAME_RE.test(name) || name.includes('..')) {
-    throw new RegistryError(`"${name}" is not a valid PyPI package name`, '', null);
+  return assertValidName(name, PYPI_NAME_RE.test(name) && !name.includes('..'), 'PyPI');
+}
+
+function parseSpec(
+  spec: string,
+  separators: string[],
+  validate: (name: string) => string,
+): { name: string; version: string | null } {
+  for (const sep of separators) {
+    const idx = sep === '@' ? spec.lastIndexOf(sep) : spec.indexOf(sep);
+    if (idx > 0) return { name: validate(spec.slice(0, idx)), version: spec.slice(idx + sep.length) || null };
   }
-  return name;
+  return { name: validate(spec), version: null };
 }
 
 /** `pkg`, `pkg@1.2.3`, `@scope/pkg` and `@scope/pkg@1.2.3` all parse. */
 export function parsePackageSpec(spec: string): { name: string; version: string | null } {
-  const at = spec.lastIndexOf('@');
-  if (at > 0) return { name: assertPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
-  return { name: assertPackageName(spec), version: null };
+  return parseSpec(spec, ['@'], assertPackageName);
 }
 
 /** Parse `pkg`, `pkg==1.2.3`, or `pkg@1.2.3` for PyPI. */
 export function parsePypiPackageSpec(spec: string): { name: string; version: string | null } {
-  const eq = spec.indexOf('==');
-  if (eq > 0) return { name: assertPypiPackageName(spec.slice(0, eq)), version: spec.slice(eq + 2) || null };
-  const at = spec.lastIndexOf('@');
-  if (at > 0) return { name: assertPypiPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
-  return { name: assertPypiPackageName(spec), version: null };
+  return parseSpec(spec, ['==', '@'], assertPypiPackageName);
 }
 
 /** A scope's slash has to be encoded; npm serves both forms, tests pin one. */
@@ -380,6 +389,7 @@ function decodeOid(bytes: Buffer): string {
   for (let i = 1; i < bytes.length; i++) {
     const b = bytes[i];
     value = value * 128 + (b & 0x7f);
+    if (!Number.isSafeInteger(value)) throw new Error('OID arc overflow');
     inArc = true;
     if ((b & 0x80) === 0) {
       arcs.push(value);
@@ -391,14 +401,16 @@ function decodeOid(bytes: Buffer): string {
   return arcs.join('.');
 }
 
-function decodeDerString(buf: Buffer): string | null {
-  if (buf.length === 0) return null;
+function decodeDerString(buf: Buffer, depth = 0): string | null {
+  if (buf.length === 0 || depth > 2) return null;
   try {
     const tlv = readDerTlv(buf, 0, buf.length);
-    // Fulcio v2 extensions carry DER UTF8String (0x0c); accept IA5String (0x16) too.
-    if (tlv.nextOffset === buf.length && (tlv.tagByte === 0x0c || tlv.tagByte === 0x16)) {
+    if (tlv.nextOffset !== buf.length) return null;
+    // Fulcio v2 extensions carry DER UTF8String (0x0c); accept IA5String (0x16) and nested OCTET STRING (0x04).
+    if (tlv.tagByte === 0x0c || tlv.tagByte === 0x16) {
       return buf.subarray(tlv.valueStart, tlv.valueEnd).toString('utf8');
     }
+    if (tlv.tagByte === 0x04) return decodeDerString(buf.subarray(tlv.valueStart, tlv.valueEnd), depth + 1);
   } catch {
     // Fall through to null when inner value is not a valid DER string.
   }
@@ -424,10 +436,13 @@ function parseX509Extensions(der: Buffer): Map<string, Buffer> {
         extPos = ext.nextOffset;
         if (ext.tagByte !== 0x30) continue;
         const oidTlv = readDerTlv(der, ext.valueStart, ext.valueEnd);
-        if (oidTlv.tagByte !== 0x06) continue;
+        if (oidTlv.tagByte !== 0x06 || oidTlv.nextOffset >= ext.valueEnd) continue;
         const oid = decodeOid(der.subarray(oidTlv.valueStart, oidTlv.valueEnd));
         let valTlv = readDerTlv(der, oidTlv.nextOffset, ext.valueEnd);
-        if (valTlv.tagByte === 0x01) valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        if (valTlv.tagByte === 0x01) {
+          if (valTlv.nextOffset >= ext.valueEnd) continue;
+          valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        }
         if (valTlv.tagByte === 0x04) out.set(oid, der.subarray(valTlv.valueStart, valTlv.valueEnd));
       }
       break;
@@ -748,19 +763,32 @@ export async function collectProvenance(spec: string, opts: CollectOptions = {})
   return collectNpmProvenance(spec, opts);
 }
 
+function selectVersions(
+  allVersions: string[],
+  wanted: string | null | undefined,
+  pkg: string,
+  registry: string,
+  metaUrl: string,
+): string[] {
+  if (!wanted) return allVersions;
+  if (!allVersions.includes(wanted)) {
+    throw new RegistryError(`${pkg} has no version ${wanted} on ${registry}`, metaUrl, 404);
+  }
+  return [wanted];
+}
+
 async function collectNpmProvenance(spec: string, opts: CollectOptions): Promise<Collected> {
   const c = client(opts, 'npm');
   const { name, version: pinned } = parsePackageSpec(spec);
   const packument = await fetchPackument(name, opts);
 
-  let names = Object.keys(packument.versions);
-  if (opts.version ?? pinned) {
-    const wanted = (opts.version ?? pinned) as string;
-    if (!names.includes(wanted)) {
-      throw new RegistryError(`${name} has no version ${wanted} on ${c.registry}`, packumentUrl(c.registry, name), 404);
-    }
-    names = [wanted];
-  }
+  const names = selectVersions(
+    Object.keys(packument.versions),
+    opts.version ?? pinned,
+    name,
+    c.registry,
+    packumentUrl(c.registry, name),
+  );
   // Publish order, newest first. The packument's key order is not guaranteed
   // and semver ordering would need a parser this package does not carry.
   names.sort((a, b) => (packument.time[a] ?? '').localeCompare(packument.time[b] ?? '')).reverse();
@@ -800,18 +828,13 @@ async function collectPypiProvenance(spec: string, opts: CollectOptions): Promis
   const { name, version: pinned } = parsePypiPackageSpec(spec);
   const project = await fetchPypiProject(name, opts);
 
-  let names = Object.keys(project.releases);
-  if (opts.version ?? pinned) {
-    const wanted = (opts.version ?? pinned) as string;
-    if (!Object.hasOwn(project.releases, wanted)) {
-      throw new RegistryError(
-        `${project.name} has no version ${wanted} on ${c.registry}`,
-        pypiProjectUrl(c.registry, project.name),
-        404,
-      );
-    }
-    names = [wanted];
-  }
+  const names = selectVersions(
+    Object.keys(project.releases),
+    opts.version ?? pinned,
+    project.name,
+    c.registry,
+    pypiProjectUrl(c.registry, project.name),
+  );
 
   const published = new Map<string, string | null>();
   const probeFiles = new Map<string, (PypiReleaseFile & { filename: string })[]>();

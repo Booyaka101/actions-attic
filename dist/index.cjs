@@ -20791,32 +20791,35 @@ function client(opts, ecosystem = resolveEcosystem(opts)) {
 }
 var NAME_RE = /^(?:@[^/\s@]+\/)?[^/\s@]+$/;
 var PYPI_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
-function assertPackageName(name) {
-  if (!NAME_RE.test(name) || name.startsWith(".") || name.startsWith("_") || name.includes("..")) {
-    throw new RegistryError(`"${name}" is not a valid npm package name`, "", null);
-  }
+function assertValidName(name, valid, label) {
+  if (!valid) throw new RegistryError(`"${name}" is not a valid ${label} package name`, "", null);
   return name;
+}
+function assertPackageName(name) {
+  return assertValidName(
+    name,
+    NAME_RE.test(name) && !name.startsWith(".") && !name.startsWith("_") && !name.includes(".."),
+    "npm"
+  );
 }
 function normalizePypiName(name) {
   return name.toLowerCase().replace(/[-_.]+/g, "-");
 }
 function assertPypiPackageName(name) {
-  if (!PYPI_NAME_RE.test(name) || name.includes("..")) {
-    throw new RegistryError(`"${name}" is not a valid PyPI package name`, "", null);
+  return assertValidName(name, PYPI_NAME_RE.test(name) && !name.includes(".."), "PyPI");
+}
+function parseSpec(spec, separators, validate) {
+  for (const sep2 of separators) {
+    const idx = sep2 === "@" ? spec.lastIndexOf(sep2) : spec.indexOf(sep2);
+    if (idx > 0) return { name: validate(spec.slice(0, idx)), version: spec.slice(idx + sep2.length) || null };
   }
-  return name;
+  return { name: validate(spec), version: null };
 }
 function parsePackageSpec(spec) {
-  const at = spec.lastIndexOf("@");
-  if (at > 0) return { name: assertPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
-  return { name: assertPackageName(spec), version: null };
+  return parseSpec(spec, ["@"], assertPackageName);
 }
 function parsePypiPackageSpec(spec) {
-  const eq = spec.indexOf("==");
-  if (eq > 0) return { name: assertPypiPackageName(spec.slice(0, eq)), version: spec.slice(eq + 2) || null };
-  const at = spec.lastIndexOf("@");
-  if (at > 0) return { name: assertPypiPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
-  return { name: assertPypiPackageName(spec), version: null };
+  return parseSpec(spec, ["==", "@"], assertPypiPackageName);
 }
 function packumentUrl(registry, name) {
   return `${registry}/${encodeURIComponent(name)}`;
@@ -20933,6 +20936,7 @@ function decodeOid(bytes) {
   for (let i = 1; i < bytes.length; i++) {
     const b = bytes[i];
     value = value * 128 + (b & 127);
+    if (!Number.isSafeInteger(value)) throw new Error("OID arc overflow");
     inArc = true;
     if ((b & 128) === 0) {
       arcs.push(value);
@@ -20943,13 +20947,15 @@ function decodeOid(bytes) {
   if (inArc) throw new Error("truncated OID arc");
   return arcs.join(".");
 }
-function decodeDerString(buf) {
-  if (buf.length === 0) return null;
+function decodeDerString(buf, depth = 0) {
+  if (buf.length === 0 || depth > 2) return null;
   try {
     const tlv = readDerTlv(buf, 0, buf.length);
-    if (tlv.nextOffset === buf.length && (tlv.tagByte === 12 || tlv.tagByte === 22)) {
+    if (tlv.nextOffset !== buf.length) return null;
+    if (tlv.tagByte === 12 || tlv.tagByte === 22) {
       return buf.subarray(tlv.valueStart, tlv.valueEnd).toString("utf8");
     }
+    if (tlv.tagByte === 4) return decodeDerString(buf.subarray(tlv.valueStart, tlv.valueEnd), depth + 1);
   } catch {
   }
   return null;
@@ -20971,10 +20977,13 @@ function parseX509Extensions(der) {
         extPos = ext.nextOffset;
         if (ext.tagByte !== 48) continue;
         const oidTlv = readDerTlv(der, ext.valueStart, ext.valueEnd);
-        if (oidTlv.tagByte !== 6) continue;
+        if (oidTlv.tagByte !== 6 || oidTlv.nextOffset >= ext.valueEnd) continue;
         const oid = decodeOid(der.subarray(oidTlv.valueStart, oidTlv.valueEnd));
         let valTlv = readDerTlv(der, oidTlv.nextOffset, ext.valueEnd);
-        if (valTlv.tagByte === 1) valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        if (valTlv.tagByte === 1) {
+          if (valTlv.nextOffset >= ext.valueEnd) continue;
+          valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        }
         if (valTlv.tagByte === 4) out.set(oid, der.subarray(valTlv.valueStart, valTlv.valueEnd));
       }
       break;
@@ -21201,18 +21210,24 @@ async function collectProvenance(spec, opts = {}) {
   if (ecosystem === "pypi") return collectPypiProvenance(spec, opts);
   return collectNpmProvenance(spec, opts);
 }
+function selectVersions(allVersions, wanted, pkg, registry, metaUrl) {
+  if (!wanted) return allVersions;
+  if (!allVersions.includes(wanted)) {
+    throw new RegistryError(`${pkg} has no version ${wanted} on ${registry}`, metaUrl, 404);
+  }
+  return [wanted];
+}
 async function collectNpmProvenance(spec, opts) {
   const c = client(opts, "npm");
   const { name, version: pinned } = parsePackageSpec(spec);
   const packument = await fetchPackument(name, opts);
-  let names = Object.keys(packument.versions);
-  if (opts.version ?? pinned) {
-    const wanted = opts.version ?? pinned;
-    if (!names.includes(wanted)) {
-      throw new RegistryError(`${name} has no version ${wanted} on ${c.registry}`, packumentUrl(c.registry, name), 404);
-    }
-    names = [wanted];
-  }
+  const names = selectVersions(
+    Object.keys(packument.versions),
+    opts.version ?? pinned,
+    name,
+    c.registry,
+    packumentUrl(c.registry, name)
+  );
   names.sort((a, b) => (packument.time[a] ?? "").localeCompare(packument.time[b] ?? "")).reverse();
   const probes = names.filter((v) => opts.probeAll || packument.versions[v]?.dist?.attestations?.url !== void 0);
   if (probes.length > 1) c.log(`${name}: reading attestations for ${probes.length} of ${names.length} versions`);
@@ -21239,18 +21254,13 @@ async function collectPypiProvenance(spec, opts) {
   const c = client(opts, "pypi");
   const { name, version: pinned } = parsePypiPackageSpec(spec);
   const project = await fetchPypiProject(name, opts);
-  let names = Object.keys(project.releases);
-  if (opts.version ?? pinned) {
-    const wanted = opts.version ?? pinned;
-    if (!Object.hasOwn(project.releases, wanted)) {
-      throw new RegistryError(
-        `${project.name} has no version ${wanted} on ${c.registry}`,
-        pypiProjectUrl(c.registry, project.name),
-        404
-      );
-    }
-    names = [wanted];
-  }
+  const names = selectVersions(
+    Object.keys(project.releases),
+    opts.version ?? pinned,
+    project.name,
+    c.registry,
+    pypiProjectUrl(c.registry, project.name)
+  );
   const published = /* @__PURE__ */ new Map();
   const probeFiles = /* @__PURE__ */ new Map();
   for (const version of names) {

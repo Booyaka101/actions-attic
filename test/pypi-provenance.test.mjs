@@ -205,6 +205,23 @@ test('extractFulcioRunPointer parses real signed DER and PEM X.509 certificates'
   // Also handles critical=true boolean on X.509 Extension entries.
   const criticalCert = makeFulcioCert({ [OID_RUN_INVOCATION]: runUrl }, { critical: true });
   assert.equal(extractFulcioRunPointer(criticalCert.derBase64).run.runId, 420001);
+
+  // Handles IA5String, nested OCTET STRING, and multi-byte DER lengths (0x81 / 0x82).
+  const ia5Cert = makeFulcioCert({ [OID_RUN_INVOCATION]: runUrl }, { encoding: 'ia5' });
+  assert.equal(extractFulcioRunPointer(ia5Cert.derBase64).run.runId, 420001);
+
+  const nestedCert = makeFulcioCert({ [OID_RUN_INVOCATION]: runUrl }, { encoding: 'nested-octet' });
+  assert.equal(extractFulcioRunPointer(nestedCert.derBase64).run.runId, 420001);
+
+  const longUrl = `https://github.com/acme/${'p'.repeat(140)}/actions/runs/420002/attempts/1`;
+  const largeCert = makeFulcioCert({
+    '1.3.6.1.4.1.57264.1.99': 'x'.repeat(260),
+    [OID_SOURCE_REPO]: `https://github.com/acme/${'p'.repeat(140)}`,
+    [OID_RUN_INVOCATION]: longUrl,
+  });
+  const largeRes = extractFulcioRunPointer(largeCert.derBase64);
+  assert.equal(largeRes.run.runId, 420002);
+  assert.equal(largeRes.run.repo, 'p'.repeat(140));
 });
 
 test('missing or unparseable Fulcio run invocation URI records source repository context', () => {

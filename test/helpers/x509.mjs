@@ -20,6 +20,7 @@ function derTlv(tag, value) {
 const seq = (...items) => derTlv(0x30, Buffer.concat(items));
 const set = (...items) => derTlv(0x31, Buffer.concat(items));
 const utf8 = (s) => derTlv(0x0c, Buffer.from(s, 'utf8'));
+const ia5 = (s) => derTlv(0x16, Buffer.from(s, 'ascii'));
 const octet = (buf) => derTlv(0x04, buf);
 const oid = (dotted) => {
   const parts = dotted.split('.').map(Number);
@@ -36,17 +37,23 @@ const oid = (dotted) => {
 const { privateKey, publicKey } = generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
 const spki = publicKey.export({ type: 'spki', format: 'der' });
 
-/** Build a signed X.509 v3 certificate carrying the requested OID -> UTF8String extensions. */
-export function makeFulcioCert(extensions = {}, { critical = false, serial = 1 } = {}) {
+/** Build a signed X.509 v3 certificate carrying the requested OID -> string extensions. */
+export function makeFulcioCert(extensions = {}, { critical = false, serial = 1, encoding = 'utf8' } = {}) {
   // ecdsa-with-SHA256: 1.2.840.10045.4.3.2
   const sigAlg = seq(oid('1.2.840.10045.4.3.2'));
   const name = seq(set(seq(oid('2.5.4.3'), utf8('fulcio-test'))));
   const validity = seq(derTlv(0x17, Buffer.from('260101000000Z')), derTlv(0x17, Buffer.from('360101000000Z')));
 
+  const encodeValue = (value) => {
+    if (encoding === 'ia5') return octet(ia5(value));
+    if (encoding === 'nested-octet') return octet(octet(utf8(value)));
+    return octet(utf8(value));
+  };
+
   const extItems = Object.entries(extensions).map(([extOid, value]) => {
     const parts = [oid(extOid)];
     if (critical) parts.push(derTlv(0x01, Buffer.from([0xff])));
-    parts.push(octet(utf8(value)));
+    parts.push(encodeValue(value));
     return seq(...parts);
   });
 
