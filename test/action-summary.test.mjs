@@ -18,6 +18,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { makeGitServer } from './helpers/fake-git.mjs';
 import { makeFakeGitHub, makeRuns } from './helpers/fake-github.mjs';
+import { makeFulcioCert } from './helpers/x509.mjs';
 
 const exec = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -312,5 +313,80 @@ test('an archiving run commits, reports the counts it committed, and links the c
     assert.equal(github.git.refs.get('attic/archive'), outputs['commit-sha']);
   } finally {
     await gh.close();
+  }
+});
+
+test('mode: provenance with ecosystem: pypi auto-resolves package from repository and renders summary', async () => {
+  const cert = makeFulcioCert({
+    '1.3.6.1.4.1.57264.1.21': 'https://github.com/acme/py-pkg/actions/runs/555/attempts/1',
+  });
+  const statement = Buffer.from(
+    JSON.stringify({
+      _type: 'https://in-toto.io/Statement/v1',
+      subject: [{ name: 'py_pkg-1.0.0-py3-none-any.whl' }],
+      predicateType: 'https://docs.pypi.org/attestations/publish/v1',
+      predicate: null,
+    }),
+    'utf8',
+  ).toString('base64');
+
+  const gh = await serve(makeGitHub({ retentionDays: 90 }).fetchImpl);
+  const pypi = await serve(
+    registryFor({
+      '/pypi/py-pkg/json': {
+        releases: {
+          '1.0.0': [
+            {
+              filename: 'py_pkg-1.0.0-py3-none-any.whl',
+              upload_time_iso_8601: '2026-09-01T00:00:00Z',
+              provenance: 'yes',
+            },
+          ],
+        },
+      },
+      '/integrity/py-pkg/1.0.0/py_pkg-1.0.0-py3-none-any.whl/provenance': {
+        version: 1,
+        attestation_bundles: [
+          {
+            attestations: [
+              {
+                version: 1,
+                verification_material: { certificate: cert.derBase64 },
+                envelope: { statement, signature: 'c2ln' },
+              },
+            ],
+          },
+        ],
+      },
+    }),
+  );
+  try {
+    const { code, stdout, summary, outputs } = await runAction(
+      {
+        token: 't',
+        mode: 'provenance',
+        ecosystem: 'pypi',
+        registry: pypi.url,
+        'retention-days': '1',
+        'fail-on-unarchived': 'true',
+      },
+      { GITHUB_API_URL: gh.url, GITHUB_REPOSITORY: 'acme/py-pkg' },
+    );
+
+    assert.equal(code, 1);
+    assertRenderable(summary);
+    assert.match(stdout, /::error::.*not archived/);
+    assert.match(summary, /<h3>actions-attic provenance: py-pkg<\/h3>/);
+    assert.match(
+      summary,
+      /<td>1\.0\.0<\/td><td><a href="https:\/\/github\.com\/acme\/py-pkg\/actions\/runs\/555\/attempts\/1">acme\/py-pkg #555\/1<\/a><\/td>/,
+    );
+    assert.match(summary, /<strong>YES<\/strong>/);
+    assert.equal(outputs['unarchived-total'], '1');
+    const parsed = JSON.parse(outputs['provenance-json']);
+    assert.equal(parsed.ecosystem, 'pypi');
+    assert.equal(parsed.package, 'py-pkg');
+  } finally {
+    await Promise.all([gh.close(), pypi.close()]);
   }
 });

@@ -1,12 +1,14 @@
 /**
- * Which published npm versions hold a signed pointer at a workflow run, and
- * whether the attic still has that run.
+ * Which published npm or PyPI versions hold a signed pointer at a workflow
+ * run, and whether the attic still has that run.
  *
- * A package published with provenance carries a SLSA v1 in-toto statement whose
- * `runDetails.metadata.invocationId` is the Actions run URL: `server_url` +
- * repository + `/actions/runs/` + `run_id` + `/attempts/` + `run_attempt`, as
- * the GitHub Actions build type specifies. SLSA's own words for the field are
- * that it "can be useful for finding associated logs or other ad-hoc analysis".
+ * An npm package published with provenance carries a SLSA v1 in-toto statement
+ * whose `runDetails.metadata.invocationId` is the Actions run URL: `server_url`
+ * + repository + `/actions/runs/` + `run_id` + `/attempts/` + `run_attempt`, as
+ * the GitHub Actions build type specifies. A PyPI package published with PEP 740
+ * provenance carries attestation bundles whose statements are either SLSA v1
+ * or `PyPI Publish v1` (with `predicate: null` and a Fulcio X.509 certificate
+ * carrying the run invocation URI in extension `1.3.6.1.4.1.57264.1.21`).
  *
  * The 2026-10-01 retention change does not touch the signature. Verifying a
  * package never fetches the run, so verification keeps working. What breaks is
@@ -14,15 +16,26 @@
  * for every version whose run is older than the retention window.
  */
 
+import { X509Certificate } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import type { Archive, RunRecord } from './archive.js';
 import { type Month, monthOf } from './months.js';
 import { type RetentionWindow, retentionLines } from './preflight.js';
 
 export const REGISTRY = 'https://registry.npmjs.org';
+export const PYPI_REGISTRY = 'https://pypi.org';
 export const SLSA_PREDICATE = 'https://slsa.dev/provenance/v1';
 /** What npm published until early 2024. Still the only provenance older versions have. */
 export const SLSA_V02_PREDICATE = 'https://slsa.dev/provenance/v0.2';
 export const NPM_PUBLISH_PREDICATE = 'https://github.com/npm/attestation/tree/main/specs/publish/v0.1';
+export const PYPI_PUBLISH_PREDICATE = 'https://docs.pypi.org/attestations/publish/v1';
+
+const OID_FULCIO_RUN_INVOCATION_URI = '1.3.6.1.4.1.57264.1.21';
+const OID_FULCIO_SOURCE_REPO_URI = '1.3.6.1.4.1.57264.1.12';
+
+export type Ecosystem = 'npm' | 'pypi' | 'auto';
+export type ResolvedEcosystem = 'npm' | 'pypi';
 
 /** What the invocationId points at, once parsed. */
 export interface RunPointer {
@@ -79,6 +92,7 @@ export interface ProvenanceCounts {
 export interface ProvenanceResult extends Omit<RetentionWindow, 'repoCreatedAt'> {
   package: string;
   registry: string;
+  ecosystem: ResolvedEcosystem;
   /** The repository the archive covers, when one is known. */
   repo: string | null;
   versions: number;
@@ -107,7 +121,11 @@ export class RegistryError extends Error {
 }
 
 export interface RegistryOptions {
+  ecosystem?: Ecosystem;
   registry?: string;
+  pypi?: string;
+  /** Working directory used when ecosystem is 'auto' (defaults to process.cwd()). */
+  cwd?: string;
   fetchImpl?: typeof fetch;
   sleep?: (ms: number) => Promise<void>;
   timeoutMs?: number;
@@ -124,9 +142,39 @@ interface Client {
   warn: (msg: string) => void;
 }
 
-function client(opts: RegistryOptions): Client {
+function isPypiUrl(url: string): boolean {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === 'pypi.org' || host.endsWith('.pypi.org');
+  } catch {
+    return /pypi\.org/i.test(url);
+  }
+}
+
+/**
+ * Resolve `'auto'` to `'pypi'` when a PyPI URL is given or `cwd` has
+ * `pyproject.toml` without `package.json`; defaults to `'npm'` when omitted
+ * for backward library compatibility.
+ */
+export function resolveEcosystem(
+  opts: Pick<RegistryOptions, 'ecosystem' | 'pypi' | 'registry' | 'cwd'> = {},
+): ResolvedEcosystem {
+  const mode = opts.ecosystem ?? 'npm';
+  if (mode === 'npm' || mode === 'pypi') return mode;
+  if (opts.pypi) return 'pypi';
+  if (opts.registry && isPypiUrl(opts.registry)) return 'pypi';
+  const cwd = opts.cwd ?? process.cwd();
+  if (existsSync(join(cwd, 'pyproject.toml')) && !existsSync(join(cwd, 'package.json'))) return 'pypi';
+  return 'npm';
+}
+
+function client(opts: RegistryOptions, ecosystem: ResolvedEcosystem = resolveEcosystem(opts)): Client {
+  const raw =
+    ecosystem === 'pypi'
+      ? (opts.pypi ?? opts.registry ?? PYPI_REGISTRY)
+      : (opts.registry ?? (process.env.NPM_CONFIG_REGISTRY || undefined) ?? REGISTRY);
   return {
-    registry: (opts.registry ?? process.env.NPM_CONFIG_REGISTRY ?? REGISTRY).replace(/\/+$/, ''),
+    registry: raw.replace(/\/+$/, ''),
     fetchImpl: opts.fetchImpl ?? fetch,
     sleep: opts.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms))),
     timeoutMs: opts.timeoutMs ?? 20_000,
@@ -137,19 +185,51 @@ function client(opts: RegistryOptions): Client {
 
 /** npm's own name rules, loosely: no spaces, no path tricks, one optional scope. */
 const NAME_RE = /^(?:@[^/\s@]+\/)?[^/\s@]+$/;
+/** PEP 508 distribution name rules, disallowing path traversal. */
+const PYPI_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
+
+function assertValidName(name: string, valid: boolean, label: string): string {
+  if (!valid) throw new RegistryError(`"${name}" is not a valid ${label} package name`, '', null);
+  return name;
+}
 
 export function assertPackageName(name: string): string {
-  if (!NAME_RE.test(name) || name.startsWith('.') || name.startsWith('_') || name.includes('..')) {
-    throw new RegistryError(`"${name}" is not a valid npm package name`, '', null);
+  return assertValidName(
+    name,
+    NAME_RE.test(name) && !name.startsWith('.') && !name.startsWith('_') && !name.includes('..'),
+    'npm',
+  );
+}
+
+/** PEP 503 project name normalization: lowercase and collapse runs of [-_.] to '-'. */
+export function normalizePypiName(name: string): string {
+  return name.toLowerCase().replace(/[-_.]+/g, '-');
+}
+
+export function assertPypiPackageName(name: string): string {
+  return assertValidName(name, PYPI_NAME_RE.test(name) && !name.includes('..'), 'PyPI');
+}
+
+function parseSpec(
+  spec: string,
+  separators: string[],
+  validate: (name: string) => string,
+): { name: string; version: string | null } {
+  for (const sep of separators) {
+    const idx = sep === '@' ? spec.lastIndexOf(sep) : spec.indexOf(sep);
+    if (idx > 0) return { name: validate(spec.slice(0, idx)), version: spec.slice(idx + sep.length) || null };
   }
-  return name;
+  return { name: validate(spec), version: null };
 }
 
 /** `pkg`, `pkg@1.2.3`, `@scope/pkg` and `@scope/pkg@1.2.3` all parse. */
 export function parsePackageSpec(spec: string): { name: string; version: string | null } {
-  const at = spec.lastIndexOf('@');
-  if (at > 0) return { name: assertPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
-  return { name: assertPackageName(spec), version: null };
+  return parseSpec(spec, ['@'], assertPackageName);
+}
+
+/** Parse `pkg`, `pkg==1.2.3`, or `pkg@1.2.3` for PyPI. */
+export function parsePypiPackageSpec(spec: string): { name: string; version: string | null } {
+  return parseSpec(spec, ['==', '@'], assertPypiPackageName);
 }
 
 /** A scope's slash has to be encoded; npm serves both forms, tests pin one. */
@@ -161,13 +241,21 @@ export function attestationsUrl(registry: string, name: string, version: string)
   return `${registry}/-/npm/v1/attestations/${encodeURIComponent(`${name}@${version}`)}`;
 }
 
+export function pypiProjectUrl(registry: string, name: string): string {
+  return `${registry}/pypi/${encodeURIComponent(normalizePypiName(name))}/json`;
+}
+
+export function pypiProvenanceUrl(registry: string, name: string, version: string, filename: string): string {
+  return `${registry}/integrity/${encodeURIComponent(normalizePypiName(name))}/${encodeURIComponent(version)}/${encodeURIComponent(filename)}/provenance`;
+}
+
 /** GET one JSON document. A 404 is an answer here, not a failure. */
-async function getJson(c: Client, url: string): Promise<unknown | null> {
+async function getJson(c: Client, url: string, accept = 'application/json'): Promise<unknown | null> {
   for (let attempt = 1; ; attempt++) {
     let res: Response;
     try {
       res = await c.fetchImpl(url, {
-        headers: { accept: 'application/json', 'user-agent': 'actions-attic' },
+        headers: { accept, 'user-agent': 'actions-attic' },
         signal: AbortSignal.timeout(c.timeoutMs),
       });
     } catch (err) {
@@ -212,7 +300,7 @@ interface Packument {
 }
 
 export async function fetchPackument(name: string, opts: RegistryOptions = {}): Promise<Packument> {
-  const c = client(opts);
+  const c = client(opts, 'npm');
   const url = packumentUrl(c.registry, assertPackageName(name));
   const data = (await getJson(c, url)) as Packument | null;
   if (!data) throw new RegistryError(`no package named "${name}" on ${c.registry}`, url, 404);
@@ -222,13 +310,298 @@ export async function fetchPackument(name: string, opts: RegistryOptions = {}): 
   return { versions: data.versions, time: data.time ?? {} };
 }
 
+export interface PypiReleaseFile {
+  filename?: string;
+  packagetype?: string;
+  upload_time_iso_8601?: string | null;
+  yanked?: boolean;
+  provenance?: unknown;
+}
+
+export interface PypiProject {
+  name: string;
+  releases: Record<string, PypiReleaseFile[]>;
+}
+
+/** Fetch the PyPI JSON project metadata for `name` (normalized per PEP 503). */
+export async function fetchPypiProject(name: string, opts: RegistryOptions = {}): Promise<PypiProject> {
+  const c = client(opts, 'pypi');
+  assertPypiPackageName(name);
+  const project = normalizePypiName(name);
+  const url = pypiProjectUrl(c.registry, project);
+  const data = (await getJson(c, url)) as { releases?: unknown } | null;
+  if (!data) throw new RegistryError(`no package named "${project}" on ${c.registry}`, url, 404);
+  if (!data.releases || typeof data.releases !== 'object' || Array.isArray(data.releases)) {
+    throw new RegistryError(`${project} has no release list on ${c.registry}`, url, null);
+  }
+  return { name: project, releases: data.releases as Record<string, PypiReleaseFile[]> };
+}
+
+interface DerTlv {
+  tagByte: number;
+  tagClass: number;
+  constructed: boolean;
+  tagNum: number;
+  valueStart: number;
+  valueEnd: number;
+  nextOffset: number;
+}
+
+function readDerTlv(buf: Buffer, offset: number, limit: number): DerTlv {
+  if (offset >= limit) throw new Error('truncated DER TLV');
+  const first = buf[offset];
+  const tagClass = first >> 6;
+  const constructed = (first & 0x20) !== 0;
+  let pos = offset + 1;
+  let tagNum = first & 0x1f;
+  if (tagNum === 0x1f) {
+    tagNum = 0;
+    while (true) {
+      if (pos >= limit) throw new Error('truncated DER high tag');
+      const b = buf[pos++];
+      tagNum = tagNum * 128 + (b & 0x7f);
+      if ((b & 0x80) === 0) break;
+    }
+  }
+  if (pos >= limit) throw new Error('truncated DER length');
+  const lenByte = buf[pos++];
+  let len: number;
+  if (lenByte < 0x80) {
+    len = lenByte;
+  } else {
+    const count = lenByte & 0x7f;
+    if (count === 0 || count > 4 || pos + count > limit) throw new Error('invalid DER length');
+    len = 0;
+    for (let i = 0; i < count; i++) len = len * 256 + buf[pos++];
+  }
+  const valueStart = pos;
+  const valueEnd = pos + len;
+  if (valueEnd > limit) throw new Error('DER TLV exceeds bounds');
+  return { tagByte: first, tagClass, constructed, tagNum, valueStart, valueEnd, nextOffset: valueEnd };
+}
+
+function decodeOid(bytes: Buffer): string {
+  if (bytes.length === 0) throw new Error('empty OID');
+  const first = Math.min(2, Math.floor(bytes[0] / 40));
+  const arcs = [first, bytes[0] - first * 40];
+  let value = 0;
+  let inArc = false;
+  for (let i = 1; i < bytes.length; i++) {
+    const b = bytes[i];
+    value = value * 128 + (b & 0x7f);
+    if (!Number.isSafeInteger(value)) throw new Error('OID arc overflow');
+    inArc = true;
+    if ((b & 0x80) === 0) {
+      arcs.push(value);
+      value = 0;
+      inArc = false;
+    }
+  }
+  if (inArc) throw new Error('truncated OID arc');
+  return arcs.join('.');
+}
+
+function decodeDerString(buf: Buffer, depth = 0): string | null {
+  if (buf.length === 0 || depth > 2) return null;
+  try {
+    const tlv = readDerTlv(buf, 0, buf.length);
+    if (tlv.nextOffset !== buf.length) return null;
+    // Fulcio v2 extensions carry DER UTF8String (0x0c); accept IA5String (0x16) and nested OCTET STRING (0x04).
+    if (tlv.tagByte === 0x0c || tlv.tagByte === 0x16) {
+      return buf.subarray(tlv.valueStart, tlv.valueEnd).toString('utf8');
+    }
+    if (tlv.tagByte === 0x04) return decodeDerString(buf.subarray(tlv.valueStart, tlv.valueEnd), depth + 1);
+  } catch {
+    // Fall through to null when inner value is not a valid DER string.
+  }
+  return null;
+}
+
+function parseX509Extensions(der: Buffer): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  const cert = readDerTlv(der, 0, der.length);
+  if (cert.tagByte !== 0x30) throw new Error('certificate is not a SEQUENCE');
+  const tbs = readDerTlv(der, cert.valueStart, cert.valueEnd);
+  if (tbs.tagByte !== 0x30) throw new Error('TBSCertificate is not a SEQUENCE');
+
+  for (let pos = tbs.valueStart; pos < tbs.valueEnd; ) {
+    const field = readDerTlv(der, pos, tbs.valueEnd);
+    pos = field.nextOffset;
+    // TBSCertificate extensions live under explicit context tag [3] (0xa3).
+    if (field.tagClass === 2 && field.constructed && field.tagNum === 3) {
+      const seq = readDerTlv(der, field.valueStart, field.valueEnd);
+      if (seq.tagByte !== 0x30) throw new Error('Extensions is not a SEQUENCE');
+      for (let extPos = seq.valueStart; extPos < seq.valueEnd; ) {
+        const ext = readDerTlv(der, extPos, seq.valueEnd);
+        extPos = ext.nextOffset;
+        if (ext.tagByte !== 0x30) continue;
+        const oidTlv = readDerTlv(der, ext.valueStart, ext.valueEnd);
+        if (oidTlv.tagByte !== 0x06 || oidTlv.nextOffset >= ext.valueEnd) continue;
+        const oid = decodeOid(der.subarray(oidTlv.valueStart, oidTlv.valueEnd));
+        let valTlv = readDerTlv(der, oidTlv.nextOffset, ext.valueEnd);
+        if (valTlv.tagByte === 0x01) {
+          if (valTlv.nextOffset >= ext.valueEnd) continue;
+          valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        }
+        if (valTlv.tagByte === 0x04) out.set(oid, der.subarray(valTlv.valueStart, valTlv.valueEnd));
+      }
+      break;
+    }
+  }
+  return out;
+}
+
+export interface FulcioExtensions {
+  runInvocationUri: string | null;
+  sourceRepositoryUri: string | null;
+}
+
+/** Parse a PEM, base64-PEM, or base64-DER Fulcio X.509 certificate and read its Fulcio OIDs. */
+export function extractFulcioExtensions(certificate: string): FulcioExtensions {
+  const trimmed = certificate.trim();
+  if (!trimmed) throw new Error('certificate is empty');
+  let x509: X509Certificate;
+  if (trimmed.includes('-----BEGIN CERTIFICATE-----')) {
+    x509 = new X509Certificate(trimmed);
+  } else {
+    const decoded = Buffer.from(trimmed, 'base64');
+    if (decoded.length === 0) throw new Error('certificate is empty');
+    const text = decoded.toString('utf8');
+    x509 = text.includes('-----BEGIN CERTIFICATE-----')
+      ? new X509Certificate(text)
+      : new X509Certificate(decoded);
+  }
+  const exts = parseX509Extensions(x509.raw);
+  const rawRun = exts.get(OID_FULCIO_RUN_INVOCATION_URI);
+  const rawRepo = exts.get(OID_FULCIO_SOURCE_REPO_URI);
+  return {
+    runInvocationUri: rawRun ? decodeDerString(rawRun) : null,
+    sourceRepositoryUri: rawRepo ? decodeDerString(rawRepo) : null,
+  };
+}
+
+/** Extract the GitHub Actions run pointer from a Fulcio X.509 certificate. */
+export function extractFulcioRunPointer(certificate: string): { run: RunPointer | null; note: string | null } {
+  let exts: FulcioExtensions;
+  try {
+    exts = extractFulcioExtensions(certificate);
+  } catch {
+    return { run: null, note: 'the Fulcio certificate could not be parsed' };
+  }
+  const repoCtx = exts.sourceRepositoryUri ? `; source repository: ${exts.sourceRepositoryUri}` : '';
+  if (!exts.runInvocationUri) {
+    return {
+      run: null,
+      note: `the Fulcio certificate has no Run Invocation URI (${OID_FULCIO_RUN_INVOCATION_URI}${repoCtx})`,
+    };
+  }
+  const run = parseInvocationId(exts.runInvocationUri);
+  if (!run) {
+    return {
+      run: null,
+      note: `Fulcio Run Invocation URI is not an Actions run URL: ${exts.runInvocationUri}${
+        exts.sourceRepositoryUri ? ` (source repository: ${exts.sourceRepositoryUri})` : ''
+      }`,
+    };
+  }
+  return { run, note: null };
+}
+
+function sortDistinctRuns(runs: Iterable<RunPointer>): RunPointer[] {
+  const byKey = new Map<string, RunPointer>();
+  for (const r of runs) {
+    const key = `${r.host.toLowerCase()}|${r.owner.toLowerCase()}|${r.repo.toLowerCase()}|${r.runId}|${r.attempt}`;
+    if (!byKey.has(key)) byKey.set(key, r);
+  }
+  return [...byKey.values()].sort(
+    (a, b) => a.runId - b.runId || a.attempt - b.attempt || a.owner.localeCompare(b.owner) || a.repo.localeCompare(b.repo),
+  );
+}
+
+function formatMultiRunNote(runs: RunPointer[]): string | null {
+  if (runs.length <= 1) return null;
+  const [primary, ...rest] = runs;
+  const sameRepo = (a: RunPointer, b: RunPointer) =>
+    a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
+  const others = rest.map((r) =>
+    sameRepo(primary, r) ? `#${r.runId}/${r.attempt}` : `${r.owner}/${r.repo} #${r.runId}/${r.attempt}`,
+  );
+  return `multiple artifact runs (also ${others.join(', ')})`;
+}
+
+/** Extract all distinct run pointers from a PyPI PEP 740 integrity response. */
+export function extractPypiRunPointers(doc: unknown): { runs: RunPointer[]; note: string | null } {
+  const bundles = (doc as { attestation_bundles?: unknown } | null)?.attestation_bundles;
+  if (!Array.isArray(bundles) || bundles.length === 0) {
+    return { runs: [], note: 'the PEP 740 provenance document has no attestation bundles' };
+  }
+  const attestations: { verification_material?: { certificate?: unknown }; envelope?: { statement?: unknown } }[] = [];
+  for (const b of bundles as { attestations?: unknown }[]) {
+    if (Array.isArray(b?.attestations)) attestations.push(...(b.attestations as typeof attestations));
+  }
+  if (attestations.length === 0) {
+    return { runs: [], note: 'the PEP 740 provenance document has no attestations' };
+  }
+
+  const runs: RunPointer[] = [];
+  const notes: string[] = [];
+  const seenTypes: string[] = [];
+
+  for (const att of attestations) {
+    const payload = att?.envelope?.statement;
+    if (typeof payload !== 'string' || payload === '') {
+      notes.push('the PEP 740 envelope carries no statement');
+      continue;
+    }
+    let statement: { predicateType?: unknown; predicate?: unknown };
+    try {
+      statement = JSON.parse(Buffer.from(payload, 'base64').toString('utf8')) as typeof statement;
+    } catch {
+      notes.push('the PEP 740 statement is not base64-encoded JSON');
+      continue;
+    }
+    const pType = typeof statement?.predicateType === 'string' ? statement.predicateType : '';
+    if (pType) seenTypes.push(pType);
+
+    const slsaReader = READERS.get(pType);
+    if (slsaReader) {
+      const res = slsaReader(statement.predicate);
+      if (res.run) runs.push(res.run);
+      else if (res.note) notes.push(res.note);
+      continue;
+    }
+
+    if (pType === PYPI_PUBLISH_PREDICATE) {
+      const cert = att?.verification_material?.certificate;
+      if (typeof cert !== 'string' || cert.trim() === '') {
+        notes.push('the PyPI publish attestation has no verification certificate');
+        continue;
+      }
+      const res = extractFulcioRunPointer(cert);
+      if (res.run) runs.push(res.run);
+      else if (res.note) notes.push(res.note);
+    }
+  }
+
+  const distinct = sortDistinctRuns(runs);
+  if (distinct.length > 0) return { runs: distinct, note: formatMultiRunNote(distinct) };
+  if (notes.length > 0) return { runs: [], note: notes[0] };
+  return {
+    runs: [],
+    note: `no SLSA or PyPI publish attestation in the bundle${seenTypes.length ? ` (${seenTypes.join(', ')})` : ''}`,
+  };
+}
+
 /**
- * Read the run out of an attestations document. Everything that can go wrong
- * with someone else's signed payload gets a reason rather than a throw: a
- * bundle with only npm's publish attestation, a payload that is not base64,
- * JSON that is not an in-toto statement, an invocationId that is not a run URL.
+ * Read the run out of an attestations or PEP 740 provenance document. Everything
+ * that can go wrong with someone else's signed payload gets a reason rather than
+ * a throw.
  */
 export function extractRunPointer(doc: unknown): { run: RunPointer | null; note: string | null } {
+  if (doc && typeof doc === 'object' && 'attestation_bundles' in doc) {
+    const { runs, note } = extractPypiRunPointers(doc);
+    return { run: runs[0] ?? null, note };
+  }
   const list = (doc as { attestations?: unknown } | null)?.attestations;
   if (!Array.isArray(list) || list.length === 0) return { run: null, note: 'the attestations document is empty' };
 
@@ -352,7 +725,32 @@ export interface CollectedVersion {
 export interface Collected {
   package: string;
   registry: string;
+  ecosystem?: ResolvedEcosystem;
   versions: CollectedVersion[];
+}
+
+function compareIso(a: string, b: string): number {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb;
+  return a.localeCompare(b);
+}
+
+function distRank(filename: string): number {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith('.whl')) return 0;
+  if (lower.endsWith('.tar.gz')) return 1;
+  return 2;
+}
+
+function earliestUploadTime(files: PypiReleaseFile[]): string | null {
+  let earliest: string | null = null;
+  for (const f of files) {
+    const t = f.upload_time_iso_8601;
+    if (typeof t !== 'string' || t === '') continue;
+    if (earliest === null || compareIso(t, earliest) < 0) earliest = t;
+  }
+  return earliest;
 }
 
 /**
@@ -360,18 +758,37 @@ export interface Collected {
  * the run its provenance names. Nothing here touches the archive or GitHub.
  */
 export async function collectProvenance(spec: string, opts: CollectOptions = {}): Promise<Collected> {
-  const c = client(opts);
+  const ecosystem = resolveEcosystem(opts);
+  if (ecosystem === 'pypi') return collectPypiProvenance(spec, opts);
+  return collectNpmProvenance(spec, opts);
+}
+
+function selectVersions(
+  allVersions: string[],
+  wanted: string | null | undefined,
+  pkg: string,
+  registry: string,
+  metaUrl: string,
+): string[] {
+  if (!wanted) return allVersions;
+  if (!allVersions.includes(wanted)) {
+    throw new RegistryError(`${pkg} has no version ${wanted} on ${registry}`, metaUrl, 404);
+  }
+  return [wanted];
+}
+
+async function collectNpmProvenance(spec: string, opts: CollectOptions): Promise<Collected> {
+  const c = client(opts, 'npm');
   const { name, version: pinned } = parsePackageSpec(spec);
   const packument = await fetchPackument(name, opts);
 
-  let names = Object.keys(packument.versions);
-  if (opts.version ?? pinned) {
-    const wanted = (opts.version ?? pinned) as string;
-    if (!names.includes(wanted)) {
-      throw new RegistryError(`${name} has no version ${wanted} on ${c.registry}`, packumentUrl(c.registry, name), 404);
-    }
-    names = [wanted];
-  }
+  const names = selectVersions(
+    Object.keys(packument.versions),
+    opts.version ?? pinned,
+    name,
+    c.registry,
+    packumentUrl(c.registry, name),
+  );
   // Publish order, newest first. The packument's key order is not guaranteed
   // and semver ordering would need a parser this package does not carry.
   names.sort((a, b) => (packument.time[a] ?? '').localeCompare(packument.time[b] ?? '')).reverse();
@@ -403,7 +820,81 @@ export async function collectProvenance(spec: string, opts: CollectOptions = {})
     versions.push({ version, publishedAt, hasAttestation: true, run, note });
   }
 
-  return { package: name, registry: c.registry, versions };
+  return { package: name, registry: c.registry, ecosystem: 'npm', versions };
+}
+
+async function collectPypiProvenance(spec: string, opts: CollectOptions): Promise<Collected> {
+  const c = client(opts, 'pypi');
+  const { name, version: pinned } = parsePypiPackageSpec(spec);
+  const project = await fetchPypiProject(name, opts);
+
+  const names = selectVersions(
+    Object.keys(project.releases),
+    opts.version ?? pinned,
+    project.name,
+    c.registry,
+    pypiProjectUrl(c.registry, project.name),
+  );
+
+  const published = new Map<string, string | null>();
+  const probeFiles = new Map<string, (PypiReleaseFile & { filename: string })[]>();
+  for (const version of names) {
+    const rawFiles = Array.isArray(project.releases[version]) ? project.releases[version] : [];
+    const active = rawFiles.filter((f) => !f.yanked);
+    const pool = active.length > 0 ? active : rawFiles;
+    published.set(version, earliestUploadTime(pool));
+    const ordered = [...pool]
+      .filter((f): f is PypiReleaseFile & { filename: string } => typeof f.filename === 'string' && f.filename !== '')
+      .sort((a, b) => distRank(a.filename) - distRank(b.filename));
+    probeFiles.set(version, opts.probeAll ? ordered : ordered.filter((f) => Boolean(f.provenance)));
+  }
+
+  names.sort((a, b) => compareIso(published.get(a) ?? '', published.get(b) ?? '')).reverse();
+
+  const probes = names.filter((v) => probeFiles.get(v)!.length > 0);
+  if (probes.length > 1) c.log(`${project.name}: reading provenance for ${probes.length} of ${names.length} versions`);
+
+  const versions: CollectedVersion[] = [];
+  for (const version of names) {
+    const publishedAt = published.get(version) ?? null;
+    const files = probeFiles.get(version)!;
+    if (files.length === 0) {
+      versions.push({ version, publishedAt, hasAttestation: false, run: null, note: null });
+      continue;
+    }
+
+    const runs: RunPointer[] = [];
+    let hadBundle = false;
+    let firstNote: string | null = null;
+    for (const file of files) {
+      const url = pypiProvenanceUrl(c.registry, project.name, version, file.filename);
+      const doc = await getJson(c, url, 'application/vnd.pypi.integrity.v1+json');
+      if (doc === null) continue;
+      hadBundle = true;
+      const extracted = extractPypiRunPointers(doc);
+      if (extracted.runs.length > 0) runs.push(...extracted.runs);
+      else if (extracted.note && !firstNote) firstNote = extracted.note;
+    }
+
+    const distinct = sortDistinctRuns(runs);
+    if (distinct.length > 0) {
+      versions.push({
+        version,
+        publishedAt,
+        hasAttestation: true,
+        run: distinct[0],
+        note: formatMultiRunNote(distinct),
+      });
+    } else if (hadBundle) {
+      versions.push({ version, publishedAt, hasAttestation: true, run: null, note: firstNote });
+    } else {
+      const advertised = files.some((f) => Boolean(f.provenance));
+      const note = advertised ? 'the integrity endpoint returned 404 for this version' : null;
+      versions.push({ version, publishedAt, hasAttestation: false, run: null, note });
+    }
+  }
+
+  return { package: project.name, registry: c.registry, ecosystem: 'pypi', versions };
 }
 
 /** Every distinct repository the collected provenance names, `owner/repo`. */
@@ -461,8 +952,10 @@ export async function resolveProvenance(opts: ResolveOptions): Promise<Provenanc
     const deleted = state !== 'out-of-scope' && (when === null || when < window.cutoffIso);
     const atRisk = deleted && (state === 'missing' || state === 'before-archive');
     const undated = when === null && state !== 'out-of-scope' ? 'no publish date on this registry, so this counts as due' : null;
+    const combinedNote =
+      note && v.note && state !== 'out-of-scope' ? `${note}; ${v.note}` : (note ?? v.note ?? undated);
     counts[COUNT_KEY[state]]++;
-    reports.push({ ...base, note: note ?? v.note ?? undated, state, runCreatedAt, deleted, atRisk });
+    reports.push({ ...base, note: combinedNote, state, runCreatedAt, deleted, atRisk });
   }
 
   const unarchived = reports.filter((r) => r.state === 'missing' || r.state === 'before-archive');
@@ -474,6 +967,7 @@ export async function resolveProvenance(opts: ResolveOptions): Promise<Provenanc
     deletionDate,
     package: collected.package,
     registry: collected.registry,
+    ecosystem: collected.ecosystem ?? 'npm',
     repo: scope ? `${scope.owner}/${scope.repo}` : null,
     versions: collected.versions.length,
     withProvenance,

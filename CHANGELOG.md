@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.6.0 - 2026-12-09
+
+### Added
+
+- PyPI PEP 740 Integrity API provenance support in `provenance` and Action `mode: provenance`.
+  Reads `/pypi/<project>/json` (normalizing project names per PEP 503 and skipping yanked
+  files unless all files for a version are yanked) and fetches `/integrity/<project>/<version>/<filename>/provenance`
+  (preferring `.whl` over `.tar.gz`, honoring PyPI's `provenance` metadata field or probing
+  all files with `--probe-all`).
+- Zero-dependency Fulcio X.509 certificate and SLSA extraction for PEP 740 bundles: handles
+  both `https://docs.pypi.org/attestations/publish/v1` (extracting OID `1.3.6.1.4.1.57264.1.21`
+  via `node:crypto` `X509Certificate` and ASN.1 DER traversal, with OID `1.3.6.1.4.1.57264.1.12`
+  recorded as context when missing or unparseable) and `https://slsa.dev/provenance/v1`.
+  Tracks distinct runs concisely when multiple artifacts in a release point to different runs.
+- CLI `--ecosystem <npm|pypi|auto>` (auto-detecting PyPI from `--pypi`, `pypi.org` registry URLs,
+  or a local `pyproject.toml` without `package.json`) and `--pypi <url>` options.
+- Action `ecosystem` input (`auto`, `npm`, `pypi`), with `package` defaulting to the repository
+  name for PyPI when omitted.
+
 ## 1.5.0 - 2026-11-29
 
 ### Added
