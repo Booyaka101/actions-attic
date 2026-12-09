@@ -1,5 +1,5 @@
 name: 'actions-attic'
-description: 'Archive workflow runs, checks and statuses into your repo before GitHub deletes them from 2026-10-01, and keep the runs npm provenance points at.'
+description: 'Archive workflow runs, checks and statuses into your repo before GitHub deletes them from 2026-10-01, and keep the runs npm and PyPI provenance point at.'
 author: 'Booyaka101'
 branding:
   icon: 'archive'
@@ -34,16 +34,20 @@ inputs:
     description: 'Preflight only: list and compare workflow run IDs even when counts match.'
     required: false
     default: 'false'
+  ecosystem:
+    description: 'Provenance only: package ecosystem (auto, npm, or pypi).'
+    required: false
+    default: 'auto'
   package:
-    description: 'Provenance only: the npm package whose published provenance names workflow runs.'
+    description: 'Provenance only: the npm or PyPI package whose published provenance names workflow runs (defaults to repository name for PyPI).'
     required: false
     default: ''
   registry:
-    description: 'Provenance only: npm registry to read from.'
+    description: 'Provenance only: registry base URL (defaults to https://registry.npmjs.org for npm, https://pypi.org for pypi).'
     required: false
-    default: 'https://registry.npmjs.org'
+    default: ''
   probe-all:
-    description: 'Provenance only: ask the attestations endpoint about every version, not only advertised ones.'
+    description: 'Provenance only: ask the provenance endpoint about every version, not only advertised ones.'
     required: false
     default: 'false'
   backfill-months:

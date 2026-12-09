@@ -61,7 +61,7 @@ actions-attic backfill <owner/repo>      walk history backwards only
 actions-attic incremental <owner/repo>   append new runs only
 actions-attic pull <owner/repo>          copy an archive ref down into a local directory
 actions-attic preflight <owner/repo>     what the retention change will delete, and what is archived
-actions-attic provenance <package>       which npm versions point signed provenance at a run, and is it archived
+actions-attic provenance <package>       which npm or PyPI versions point provenance at a run, and is it archived
 actions-attic show-run <id>              print the archived record for one run id
 actions-attic build                      build a SQLite index over the archive
 actions-attic flake <workflow>           flake rate for one workflow
@@ -286,10 +286,22 @@ than the retention window.
 `npm audit signatures` and every sigstore check keep working exactly as before. What breaks
 is the audit trail the pointer names.
 
-`provenance` reads the packument for the version list, then the attestations endpoint for
+`provenance` supports both **npm** and **PyPI (PEP 740)**.
+
+For **npm**, it reads the packument for the version list, then the attestations endpoint for
 each version that has one, decodes the DSSE payload, takes the in-toto statement whose
 predicate type is `https://slsa.dev/provenance/v1`, and cross-references the run id and
 attempt against the archive using the same identity the archive keys on.
+
+For **PyPI**, it normalizes the project name per PEP 503, reads `/pypi/<project>/json`
+(skipping yanked files unless all files for a version are yanked), and queries the PEP 740
+Integrity API (`/integrity/<project>/<version>/<filename>/provenance`, preferring `.whl`
+over `.tar.gz`). It handles both `slsa.dev/provenance/v1` statements and `PyPI Publish v1`
+attestations (`https://docs.pypi.org/attestations/publish/v1`), extracting the Actions run
+URL from the Fulcio X.509 certificate extension `1.3.6.1.4.1.57264.1.21` using Node's
+built-in `X509Certificate`. Use `--ecosystem pypi` or `--pypi <url>`, or let `--ecosystem auto`
+detect PyPI from `--pypi`, a `pypi.org` registry URL, or a local `pyproject.toml` without
+`package.json`.
 
 Versions published before early 2024 carry `https://slsa.dev/provenance/v0.2` instead, which
 names no run URL. Those are read too, from `invocation.environment`, or from the git remote
@@ -347,7 +359,8 @@ archive, and the provenance itself answers it before that. Pass it when a packag
 provenance names more than one repository, the one case neither can decide.
 
 `--json` prints the structured result and nothing else, `--all` lists the versions published
-without provenance too, `--version` checks one version, and `--registry` points at a mirror.
+without provenance too, `--version` checks one version, `--ecosystem <npm|pypi|auto>` selects
+the registry ecosystem, `--pypi <url>` sets a PyPI base URL, and `--registry` points at a mirror.
 `--fail-on-unarchived` exits 1 while a referenced run is unarchived and due for deletion, and
 refuses to run at all when there is no archive to check against, so a scheduled check that
 loses its token fails rather than passing on no evidence.
@@ -442,9 +455,10 @@ fields `null`; nothing needs to be rewalked.
 | `skip-checks` / `skip-statuses` | `false` | Runs-only archiving, much cheaper |
 | `retention-days` | read from the API | Preflight and provenance: override the retention window |
 | `fail-on-unarchived` | `false` | Preflight and provenance: fail the step while at-risk records are unarchived |
-| `package` | none | Provenance only: the npm package whose provenance names workflow runs. Required for `mode: provenance`. |
-| `registry` | `https://registry.npmjs.org` | Provenance only: read from a mirror instead |
-| `probe-all` | `false` | Provenance only: ask the attestations endpoint about every version, not only the advertised ones |
+| `ecosystem` | `auto` | Provenance only: package ecosystem (`auto`, `npm`, or `pypi`) |
+| `package` | none (repo name for PyPI) | Provenance only: the npm or PyPI package whose provenance names workflow runs. Required for npm `mode: provenance`. |
+| `registry` | npmjs.org / pypi.org | Provenance only: read from a custom registry or mirror instead |
+| `probe-all` | `false` | Provenance only: ask the provenance endpoint about every version, not only the advertised ones |
 
 Outputs: `runs-added`, `checks-added`, `statuses-added`, `committed`, `commit-sha`, `backfill-frontier`, `backfill-complete`, `requests-used`, `branch`. Preflight sets `retention-days`, `retention-source`, `unarchived-total` and `preflight-json`. Provenance sets the same three, with `unarchived-total` counting referenced runs due for deletion, plus `provenance-json`.
 
@@ -494,8 +508,8 @@ The JSONL is plain text, so `grep`, `jq` and `git log` work on it directly. That
 - **Single repository per archive.** No org-wide rollup.
 - **No log text.** Job logs are a much larger retention problem and are out of scope; this archives the run, check and status metadata.
 - **No artifacts.**
-- `provenance` reads npm. Other registries publish attestations in their own shapes, and only the
-  GitHub Actions build type is parsed, in both the SLSA v1 and v0.2 forms npm has published, so a
+- `provenance` reads npm and PyPI (PEP 740). Other registries publish attestations in their own shapes, and only the
+  GitHub Actions build type is parsed (SLSA v1 and v0.2 on npm; `PyPI Publish v1` Fulcio certificates and SLSA v1 on PyPI), so a
   package built anywhere else reports its provenance as unreadable rather than guessing.
 - The 1,000-result search cap is worked around by halving the window, down to the second if a day needs it. Only more than 1,000 runs inside a single second is beyond reach; that warns and takes the 1,000 it can get.
 - The same goes for preflight's run count and GitHub's 2,500 cap on `total_count`. More than 2,500 runs inside a single second count as 2,500, with a warning that the number is a lower bound.

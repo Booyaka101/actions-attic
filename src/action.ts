@@ -13,10 +13,12 @@ import {
   runPreflight,
 } from './preflight.js';
 import {
+  type Ecosystem,
   type ProvenanceResult,
   collectProvenance,
   formatProvenance,
   notesFor,
+  resolveEcosystem,
   resolveProvenance,
   stateCells,
   verdict as provenanceVerdict,
@@ -242,21 +244,34 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
 }
 
 /**
- * Which published versions of an npm package point provenance at a run this
- * archive is supposed to hold. Reads the archive, never writes it.
+ * Which published versions of an npm or PyPI package point provenance at a run
+ * this archive is supposed to hold. Reads the archive, never writes it.
  */
 async function provenanceRun(api: Api, backend: RefBackend, owner: string, repo: string): Promise<void> {
-  const spec = core.getInput('package').trim();
+  const ecoRaw = input('ecosystem', 'auto').trim().toLowerCase();
+  if (ecoRaw !== 'auto' && ecoRaw !== 'npm' && ecoRaw !== 'pypi') {
+    throw new Error(`input "ecosystem" must be auto, npm, or pypi, got "${ecoRaw}"`);
+  }
+  const registry = core.getInput('registry').trim() || undefined;
+  const cwd = process.env.GITHUB_WORKSPACE || process.cwd();
+  const ecosystem = resolveEcosystem({ ecosystem: ecoRaw as Ecosystem, registry, cwd });
+  let spec = core.getInput('package').trim();
   if (!spec) {
-    core.setFailed('mode: provenance needs a `package` input, e.g. `package: my-package`.');
-    return;
+    if (ecosystem === 'pypi') {
+      spec = repo;
+    } else {
+      core.setFailed('mode: provenance needs a `package` input, e.g. `package: my-package`.');
+      return;
+    }
   }
   const retentionRaw = core.getInput('retention-days').trim();
   const retentionDays = retentionRaw === '' ? null : intInput('retention-days', 90, 1, 3650);
   const failOn = boolInput('fail-on-unarchived');
 
   const collected = await collectProvenance(spec, {
-    registry: input('registry', 'https://registry.npmjs.org'),
+    ecosystem,
+    registry,
+    cwd,
     probeAll: boolInput('probe-all'),
     log: (m) => core.info(m),
     warn: (m) => core.warning(m),

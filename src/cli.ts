@@ -39,7 +39,7 @@ COMMANDS
   incremental <owner/repo>   Append new runs only
   pull <owner/repo>          Copy an archive ref down into a local directory
   preflight <owner/repo>     What is past the retention cutoff, and what is archived
-  provenance <package>       Which npm versions point signed provenance at a run, and is it archived
+  provenance <package>       Which npm or PyPI versions point provenance at a run, and is it archived
   show-run <id>              Print the archived record for one run id
   build                      Build a SQLite index over the archive
   flake <workflow>           Flake rate for one workflow
@@ -66,11 +66,13 @@ PREFLIGHT OPTIONS
   --archive <dir>            Compare against a local archive directory instead of the archive ref
 
 PROVENANCE OPTIONS
+  --ecosystem <name>         Package ecosystem: npm, pypi, or auto (default: auto)
   --repo <owner/repo>        Repository the archive covers (default: from the archive, else the provenance)
   --version <v>              Check one published version instead of all of them
   --all                      List versions published without provenance too
-  --probe-all                Ask the attestations endpoint about every version, not only advertised ones
-  --registry <url>           npm registry (default: https://registry.npmjs.org)
+  --probe-all                Ask the provenance endpoint about every version, not only advertised ones
+  --registry <url>           Registry base URL (default: npmjs.org for npm, pypi.org for pypi)
+  --pypi <url>               PyPI base URL (implies --ecosystem pypi; default: https://pypi.org)
   --fail-on-unarchived       Exit 1 when a referenced run is unarchived and due for deletion
 
 SHOW-RUN OPTIONS
@@ -396,10 +398,10 @@ async function cmdPreflight(args: Args): Promise<number> {
 }
 
 /**
- * Which published versions of an npm package carry a signed pointer at a
- * workflow run, and whether the attic still holds it. The registry half needs
- * no credentials; a token only buys the repository's real retention setting and
- * the archive ref when --archive is not given.
+ * Which published versions of an npm or PyPI package carry a signed pointer at
+ * a workflow run, and whether the attic still holds it. The registry half
+ * needs no credentials; a token only buys the repository's real retention
+ * setting and the archive ref when --archive is not given.
  */
 async function cmdProvenance(args: Args): Promise<number> {
   const spec = args.positional[0];
@@ -409,10 +411,24 @@ async function cmdProvenance(args: Args): Promise<number> {
   const stderr = (m: string) => process.stderr.write(`${m}\n`);
   const warn = (m: string) => process.stderr.write(`warning: ${m}\n`);
 
+  const ecoRaw = str(args, 'ecosystem', 'auto').toLowerCase();
+  if (ecoRaw !== 'npm' && ecoRaw !== 'pypi' && ecoRaw !== 'auto') {
+    throw new UsageError(`--ecosystem must be npm, pypi, or auto, got "${ecoRaw}"`);
+  }
+  const pypiRaw = args.flags.get('pypi') === undefined ? undefined : str(args, 'pypi', '');
+  if (pypiRaw === '') throw new UsageError('--pypi needs a value');
+  if (ecoRaw === 'npm' && pypiRaw !== undefined) {
+    throw new UsageError('--pypi cannot be used with --ecosystem npm');
+  }
+  const registryRaw = args.flags.get('registry') === undefined ? undefined : str(args, 'registry', '');
+  if (registryRaw === '') throw new UsageError('--registry needs a value');
+
   const collected = await collectProvenance(spec, {
+    ecosystem: ecoRaw,
     version: args.flags.get('version') === undefined ? null : str(args, 'version', ''),
     probeAll: args.flags.get('probe-all') === true,
-    registry: str(args, 'registry', process.env.NPM_CONFIG_REGISTRY ?? 'https://registry.npmjs.org'),
+    registry: registryRaw,
+    pypi: pypiRaw,
     log: stderr,
     warn,
   });

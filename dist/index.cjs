@@ -20738,10 +20738,17 @@ function formatPreflight(result, nextCommand) {
 }
 
 // src/provenance.ts
+var import_node_crypto2 = require("node:crypto");
+var import_node_fs = require("node:fs");
+var import_node_path2 = require("node:path");
 var REGISTRY = "https://registry.npmjs.org";
+var PYPI_REGISTRY = "https://pypi.org";
 var SLSA_PREDICATE = "https://slsa.dev/provenance/v1";
 var SLSA_V02_PREDICATE = "https://slsa.dev/provenance/v0.2";
 var NPM_PUBLISH_PREDICATE = "https://github.com/npm/attestation/tree/main/specs/publish/v0.1";
+var PYPI_PUBLISH_PREDICATE = "https://docs.pypi.org/attestations/publish/v1";
+var OID_FULCIO_RUN_INVOCATION_URI = "1.3.6.1.4.1.57264.1.21";
+var OID_FULCIO_SOURCE_REPO_URI = "1.3.6.1.4.1.57264.1.12";
 var RegistryError = class extends Error {
   url;
   status;
@@ -20752,9 +20759,27 @@ var RegistryError = class extends Error {
     this.status = status;
   }
 };
-function client(opts) {
+function isPypiUrl(url) {
+  try {
+    const host = new URL(url).hostname.toLowerCase();
+    return host === "pypi.org" || host.endsWith(".pypi.org");
+  } catch {
+    return /pypi\.org/i.test(url);
+  }
+}
+function resolveEcosystem(opts = {}) {
+  const mode = opts.ecosystem ?? "npm";
+  if (mode === "npm" || mode === "pypi") return mode;
+  if (opts.pypi) return "pypi";
+  if (opts.registry && isPypiUrl(opts.registry)) return "pypi";
+  const cwd = opts.cwd ?? process.cwd();
+  if ((0, import_node_fs.existsSync)((0, import_node_path2.join)(cwd, "pyproject.toml")) && !(0, import_node_fs.existsSync)((0, import_node_path2.join)(cwd, "package.json"))) return "pypi";
+  return "npm";
+}
+function client(opts, ecosystem = resolveEcosystem(opts)) {
+  const raw = ecosystem === "pypi" ? opts.pypi ?? opts.registry ?? PYPI_REGISTRY : opts.registry ?? (process.env.NPM_CONFIG_REGISTRY || void 0) ?? REGISTRY;
   return {
-    registry: (opts.registry ?? process.env.NPM_CONFIG_REGISTRY ?? REGISTRY).replace(/\/+$/, ""),
+    registry: raw.replace(/\/+$/, ""),
     fetchImpl: opts.fetchImpl ?? fetch,
     sleep: opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))),
     timeoutMs: opts.timeoutMs ?? 2e4,
@@ -20765,9 +20790,19 @@ function client(opts) {
   };
 }
 var NAME_RE = /^(?:@[^/\s@]+\/)?[^/\s@]+$/;
+var PYPI_NAME_RE = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/;
 function assertPackageName(name) {
   if (!NAME_RE.test(name) || name.startsWith(".") || name.startsWith("_") || name.includes("..")) {
     throw new RegistryError(`"${name}" is not a valid npm package name`, "", null);
+  }
+  return name;
+}
+function normalizePypiName(name) {
+  return name.toLowerCase().replace(/[-_.]+/g, "-");
+}
+function assertPypiPackageName(name) {
+  if (!PYPI_NAME_RE.test(name) || name.includes("..")) {
+    throw new RegistryError(`"${name}" is not a valid PyPI package name`, "", null);
   }
   return name;
 }
@@ -20776,18 +20811,31 @@ function parsePackageSpec(spec) {
   if (at > 0) return { name: assertPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
   return { name: assertPackageName(spec), version: null };
 }
+function parsePypiPackageSpec(spec) {
+  const eq = spec.indexOf("==");
+  if (eq > 0) return { name: assertPypiPackageName(spec.slice(0, eq)), version: spec.slice(eq + 2) || null };
+  const at = spec.lastIndexOf("@");
+  if (at > 0) return { name: assertPypiPackageName(spec.slice(0, at)), version: spec.slice(at + 1) || null };
+  return { name: assertPypiPackageName(spec), version: null };
+}
 function packumentUrl(registry, name) {
   return `${registry}/${encodeURIComponent(name)}`;
 }
 function attestationsUrl(registry, name, version) {
   return `${registry}/-/npm/v1/attestations/${encodeURIComponent(`${name}@${version}`)}`;
 }
-async function getJson(c, url) {
+function pypiProjectUrl(registry, name) {
+  return `${registry}/pypi/${encodeURIComponent(normalizePypiName(name))}/json`;
+}
+function pypiProvenanceUrl(registry, name, version, filename) {
+  return `${registry}/integrity/${encodeURIComponent(normalizePypiName(name))}/${encodeURIComponent(version)}/${encodeURIComponent(filename)}/provenance`;
+}
+async function getJson(c, url, accept = "application/json") {
   for (let attempt = 1; ; attempt++) {
     let res;
     try {
       res = await c.fetchImpl(url, {
-        headers: { accept: "application/json", "user-agent": "actions-attic" },
+        headers: { accept, "user-agent": "actions-attic" },
         signal: AbortSignal.timeout(c.timeoutMs)
       });
     } catch (err) {
@@ -20823,7 +20871,7 @@ async function getJson(c, url) {
   }
 }
 async function fetchPackument(name, opts = {}) {
-  const c = client(opts);
+  const c = client(opts, "npm");
   const url = packumentUrl(c.registry, assertPackageName(name));
   const data = await getJson(c, url);
   if (!data) throw new RegistryError(`no package named "${name}" on ${c.registry}`, url, 404);
@@ -20832,7 +20880,231 @@ async function fetchPackument(name, opts = {}) {
   }
   return { versions: data.versions, time: data.time ?? {} };
 }
+async function fetchPypiProject(name, opts = {}) {
+  const c = client(opts, "pypi");
+  assertPypiPackageName(name);
+  const project = normalizePypiName(name);
+  const url = pypiProjectUrl(c.registry, project);
+  const data = await getJson(c, url);
+  if (!data) throw new RegistryError(`no package named "${project}" on ${c.registry}`, url, 404);
+  if (!data.releases || typeof data.releases !== "object" || Array.isArray(data.releases)) {
+    throw new RegistryError(`${project} has no release list on ${c.registry}`, url, null);
+  }
+  return { name: project, releases: data.releases };
+}
+function readDerTlv(buf, offset, limit) {
+  if (offset >= limit) throw new Error("truncated DER TLV");
+  const first = buf[offset];
+  const tagClass = first >> 6;
+  const constructed = (first & 32) !== 0;
+  let pos = offset + 1;
+  let tagNum = first & 31;
+  if (tagNum === 31) {
+    tagNum = 0;
+    while (true) {
+      if (pos >= limit) throw new Error("truncated DER high tag");
+      const b = buf[pos++];
+      tagNum = tagNum * 128 + (b & 127);
+      if ((b & 128) === 0) break;
+    }
+  }
+  if (pos >= limit) throw new Error("truncated DER length");
+  const lenByte = buf[pos++];
+  let len;
+  if (lenByte < 128) {
+    len = lenByte;
+  } else {
+    const count = lenByte & 127;
+    if (count === 0 || count > 4 || pos + count > limit) throw new Error("invalid DER length");
+    len = 0;
+    for (let i = 0; i < count; i++) len = len * 256 + buf[pos++];
+  }
+  const valueStart = pos;
+  const valueEnd = pos + len;
+  if (valueEnd > limit) throw new Error("DER TLV exceeds bounds");
+  return { tagByte: first, tagClass, constructed, tagNum, valueStart, valueEnd, nextOffset: valueEnd };
+}
+function decodeOid(bytes) {
+  if (bytes.length === 0) throw new Error("empty OID");
+  const first = Math.min(2, Math.floor(bytes[0] / 40));
+  const arcs = [first, bytes[0] - first * 40];
+  let value = 0;
+  let inArc = false;
+  for (let i = 1; i < bytes.length; i++) {
+    const b = bytes[i];
+    value = value * 128 + (b & 127);
+    inArc = true;
+    if ((b & 128) === 0) {
+      arcs.push(value);
+      value = 0;
+      inArc = false;
+    }
+  }
+  if (inArc) throw new Error("truncated OID arc");
+  return arcs.join(".");
+}
+function decodeDerString(buf) {
+  if (buf.length === 0) return null;
+  try {
+    const tlv = readDerTlv(buf, 0, buf.length);
+    if (tlv.nextOffset === buf.length && (tlv.tagByte === 12 || tlv.tagByte === 22)) {
+      return buf.subarray(tlv.valueStart, tlv.valueEnd).toString("utf8");
+    }
+  } catch {
+  }
+  return null;
+}
+function parseX509Extensions(der) {
+  const out = /* @__PURE__ */ new Map();
+  const cert = readDerTlv(der, 0, der.length);
+  if (cert.tagByte !== 48) throw new Error("certificate is not a SEQUENCE");
+  const tbs = readDerTlv(der, cert.valueStart, cert.valueEnd);
+  if (tbs.tagByte !== 48) throw new Error("TBSCertificate is not a SEQUENCE");
+  for (let pos = tbs.valueStart; pos < tbs.valueEnd; ) {
+    const field = readDerTlv(der, pos, tbs.valueEnd);
+    pos = field.nextOffset;
+    if (field.tagClass === 2 && field.constructed && field.tagNum === 3) {
+      const seq = readDerTlv(der, field.valueStart, field.valueEnd);
+      if (seq.tagByte !== 48) throw new Error("Extensions is not a SEQUENCE");
+      for (let extPos = seq.valueStart; extPos < seq.valueEnd; ) {
+        const ext = readDerTlv(der, extPos, seq.valueEnd);
+        extPos = ext.nextOffset;
+        if (ext.tagByte !== 48) continue;
+        const oidTlv = readDerTlv(der, ext.valueStart, ext.valueEnd);
+        if (oidTlv.tagByte !== 6) continue;
+        const oid = decodeOid(der.subarray(oidTlv.valueStart, oidTlv.valueEnd));
+        let valTlv = readDerTlv(der, oidTlv.nextOffset, ext.valueEnd);
+        if (valTlv.tagByte === 1) valTlv = readDerTlv(der, valTlv.nextOffset, ext.valueEnd);
+        if (valTlv.tagByte === 4) out.set(oid, der.subarray(valTlv.valueStart, valTlv.valueEnd));
+      }
+      break;
+    }
+  }
+  return out;
+}
+function extractFulcioExtensions(certificate) {
+  const trimmed = certificate.trim();
+  if (!trimmed) throw new Error("certificate is empty");
+  let x509;
+  if (trimmed.includes("-----BEGIN CERTIFICATE-----")) {
+    x509 = new import_node_crypto2.X509Certificate(trimmed);
+  } else {
+    const decoded = Buffer.from(trimmed, "base64");
+    if (decoded.length === 0) throw new Error("certificate is empty");
+    const text = decoded.toString("utf8");
+    x509 = text.includes("-----BEGIN CERTIFICATE-----") ? new import_node_crypto2.X509Certificate(text) : new import_node_crypto2.X509Certificate(decoded);
+  }
+  const exts = parseX509Extensions(x509.raw);
+  const rawRun = exts.get(OID_FULCIO_RUN_INVOCATION_URI);
+  const rawRepo = exts.get(OID_FULCIO_SOURCE_REPO_URI);
+  return {
+    runInvocationUri: rawRun ? decodeDerString(rawRun) : null,
+    sourceRepositoryUri: rawRepo ? decodeDerString(rawRepo) : null
+  };
+}
+function extractFulcioRunPointer(certificate) {
+  let exts;
+  try {
+    exts = extractFulcioExtensions(certificate);
+  } catch {
+    return { run: null, note: "the Fulcio certificate could not be parsed" };
+  }
+  const repoCtx = exts.sourceRepositoryUri ? `; source repository: ${exts.sourceRepositoryUri}` : "";
+  if (!exts.runInvocationUri) {
+    return {
+      run: null,
+      note: `the Fulcio certificate has no Run Invocation URI (${OID_FULCIO_RUN_INVOCATION_URI}${repoCtx})`
+    };
+  }
+  const run2 = parseInvocationId(exts.runInvocationUri);
+  if (!run2) {
+    return {
+      run: null,
+      note: `Fulcio Run Invocation URI is not an Actions run URL: ${exts.runInvocationUri}${exts.sourceRepositoryUri ? ` (source repository: ${exts.sourceRepositoryUri})` : ""}`
+    };
+  }
+  return { run: run2, note: null };
+}
+function sortDistinctRuns(runs) {
+  const byKey = /* @__PURE__ */ new Map();
+  for (const r of runs) {
+    const key = `${r.host.toLowerCase()}|${r.owner.toLowerCase()}|${r.repo.toLowerCase()}|${r.runId}|${r.attempt}`;
+    if (!byKey.has(key)) byKey.set(key, r);
+  }
+  return [...byKey.values()].sort(
+    (a, b) => a.runId - b.runId || a.attempt - b.attempt || a.owner.localeCompare(b.owner) || a.repo.localeCompare(b.repo)
+  );
+}
+function formatMultiRunNote(runs) {
+  if (runs.length <= 1) return null;
+  const [primary, ...rest] = runs;
+  const sameRepo = (a, b) => a.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
+  const others = rest.map(
+    (r) => sameRepo(primary, r) ? `#${r.runId}/${r.attempt}` : `${r.owner}/${r.repo} #${r.runId}/${r.attempt}`
+  );
+  return `multiple artifact runs (also ${others.join(", ")})`;
+}
+function extractPypiRunPointers(doc) {
+  const bundles = doc?.attestation_bundles;
+  if (!Array.isArray(bundles) || bundles.length === 0) {
+    return { runs: [], note: "the PEP 740 provenance document has no attestation bundles" };
+  }
+  const attestations = [];
+  for (const b of bundles) {
+    if (Array.isArray(b?.attestations)) attestations.push(...b.attestations);
+  }
+  if (attestations.length === 0) {
+    return { runs: [], note: "the PEP 740 provenance document has no attestations" };
+  }
+  const runs = [];
+  const notes = [];
+  const seenTypes = [];
+  for (const att of attestations) {
+    const payload = att?.envelope?.statement;
+    if (typeof payload !== "string" || payload === "") {
+      notes.push("the PEP 740 envelope carries no statement");
+      continue;
+    }
+    let statement;
+    try {
+      statement = JSON.parse(Buffer.from(payload, "base64").toString("utf8"));
+    } catch {
+      notes.push("the PEP 740 statement is not base64-encoded JSON");
+      continue;
+    }
+    const pType = typeof statement?.predicateType === "string" ? statement.predicateType : "";
+    if (pType) seenTypes.push(pType);
+    const slsaReader = READERS.get(pType);
+    if (slsaReader) {
+      const res = slsaReader(statement.predicate);
+      if (res.run) runs.push(res.run);
+      else if (res.note) notes.push(res.note);
+      continue;
+    }
+    if (pType === PYPI_PUBLISH_PREDICATE) {
+      const cert = att?.verification_material?.certificate;
+      if (typeof cert !== "string" || cert.trim() === "") {
+        notes.push("the PyPI publish attestation has no verification certificate");
+        continue;
+      }
+      const res = extractFulcioRunPointer(cert);
+      if (res.run) runs.push(res.run);
+      else if (res.note) notes.push(res.note);
+    }
+  }
+  const distinct = sortDistinctRuns(runs);
+  if (distinct.length > 0) return { runs: distinct, note: formatMultiRunNote(distinct) };
+  if (notes.length > 0) return { runs: [], note: notes[0] };
+  return {
+    runs: [],
+    note: `no SLSA or PyPI publish attestation in the bundle${seenTypes.length ? ` (${seenTypes.join(", ")})` : ""}`
+  };
+}
 function extractRunPointer(doc) {
+  if (doc && typeof doc === "object" && "attestation_bundles" in doc) {
+    const { runs, note } = extractPypiRunPointers(doc);
+    return { run: runs[0] ?? null, note };
+  }
   const list = doc?.attestations;
   if (!Array.isArray(list) || list.length === 0) return { run: null, note: "the attestations document is empty" };
   const slsa = list.find((a) => READERS.has(a?.predicateType));
@@ -20903,8 +21175,34 @@ function parseInvocationId(url) {
   if (!Number.isSafeInteger(runId)) return null;
   return { host: m[1], owner: m[2], repo: m[3], runId, attempt: m[5] ? Number(m[5]) : 1, url: url.trim() };
 }
+function compareIso(a, b) {
+  const ta = Date.parse(a);
+  const tb = Date.parse(b);
+  if (!Number.isNaN(ta) && !Number.isNaN(tb) && ta !== tb) return ta - tb;
+  return a.localeCompare(b);
+}
+function distRank(filename) {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".whl")) return 0;
+  if (lower.endsWith(".tar.gz")) return 1;
+  return 2;
+}
+function earliestUploadTime(files) {
+  let earliest = null;
+  for (const f of files) {
+    const t = f.upload_time_iso_8601;
+    if (typeof t !== "string" || t === "") continue;
+    if (earliest === null || compareIso(t, earliest) < 0) earliest = t;
+  }
+  return earliest;
+}
 async function collectProvenance(spec, opts = {}) {
-  const c = client(opts);
+  const ecosystem = resolveEcosystem(opts);
+  if (ecosystem === "pypi") return collectPypiProvenance(spec, opts);
+  return collectNpmProvenance(spec, opts);
+}
+async function collectNpmProvenance(spec, opts) {
+  const c = client(opts, "npm");
   const { name, version: pinned } = parsePackageSpec(spec);
   const packument = await fetchPackument(name, opts);
   let names = Object.keys(packument.versions);
@@ -20935,7 +21233,75 @@ async function collectProvenance(spec, opts = {}) {
     const { run: run2, note } = extractRunPointer(doc);
     versions.push({ version, publishedAt, hasAttestation: true, run: run2, note });
   }
-  return { package: name, registry: c.registry, versions };
+  return { package: name, registry: c.registry, ecosystem: "npm", versions };
+}
+async function collectPypiProvenance(spec, opts) {
+  const c = client(opts, "pypi");
+  const { name, version: pinned } = parsePypiPackageSpec(spec);
+  const project = await fetchPypiProject(name, opts);
+  let names = Object.keys(project.releases);
+  if (opts.version ?? pinned) {
+    const wanted = opts.version ?? pinned;
+    if (!Object.hasOwn(project.releases, wanted)) {
+      throw new RegistryError(
+        `${project.name} has no version ${wanted} on ${c.registry}`,
+        pypiProjectUrl(c.registry, project.name),
+        404
+      );
+    }
+    names = [wanted];
+  }
+  const published = /* @__PURE__ */ new Map();
+  const probeFiles = /* @__PURE__ */ new Map();
+  for (const version of names) {
+    const rawFiles = Array.isArray(project.releases[version]) ? project.releases[version] : [];
+    const active = rawFiles.filter((f) => !f.yanked);
+    const pool = active.length > 0 ? active : rawFiles;
+    published.set(version, earliestUploadTime(pool));
+    const ordered = [...pool].filter((f) => typeof f.filename === "string" && f.filename !== "").sort((a, b) => distRank(a.filename) - distRank(b.filename));
+    probeFiles.set(version, opts.probeAll ? ordered : ordered.filter((f) => Boolean(f.provenance)));
+  }
+  names.sort((a, b) => compareIso(published.get(a) ?? "", published.get(b) ?? "")).reverse();
+  const probes = names.filter((v) => probeFiles.get(v).length > 0);
+  if (probes.length > 1) c.log(`${project.name}: reading provenance for ${probes.length} of ${names.length} versions`);
+  const versions = [];
+  for (const version of names) {
+    const publishedAt = published.get(version) ?? null;
+    const files = probeFiles.get(version);
+    if (files.length === 0) {
+      versions.push({ version, publishedAt, hasAttestation: false, run: null, note: null });
+      continue;
+    }
+    const runs = [];
+    let hadBundle = false;
+    let firstNote = null;
+    for (const file of files) {
+      const url = pypiProvenanceUrl(c.registry, project.name, version, file.filename);
+      const doc = await getJson(c, url, "application/vnd.pypi.integrity.v1+json");
+      if (doc === null) continue;
+      hadBundle = true;
+      const extracted = extractPypiRunPointers(doc);
+      if (extracted.runs.length > 0) runs.push(...extracted.runs);
+      else if (extracted.note && !firstNote) firstNote = extracted.note;
+    }
+    const distinct = sortDistinctRuns(runs);
+    if (distinct.length > 0) {
+      versions.push({
+        version,
+        publishedAt,
+        hasAttestation: true,
+        run: distinct[0],
+        note: formatMultiRunNote(distinct)
+      });
+    } else if (hadBundle) {
+      versions.push({ version, publishedAt, hasAttestation: true, run: null, note: firstNote });
+    } else {
+      const advertised = files.some((f) => Boolean(f.provenance));
+      const note = advertised ? "the integrity endpoint returned 404 for this version" : null;
+      versions.push({ version, publishedAt, hasAttestation: false, run: null, note });
+    }
+  }
+  return { package: project.name, registry: c.registry, ecosystem: "pypi", versions };
 }
 async function resolveProvenance(opts) {
   const { collected, archive, scope, window } = opts;
@@ -20969,8 +21335,9 @@ async function resolveProvenance(opts) {
     const deleted = state !== "out-of-scope" && (when === null || when < window.cutoffIso);
     const atRisk = deleted && (state === "missing" || state === "before-archive");
     const undated = when === null && state !== "out-of-scope" ? "no publish date on this registry, so this counts as due" : null;
+    const combinedNote = note && v.note && state !== "out-of-scope" ? `${note}; ${v.note}` : note ?? v.note ?? undated;
     counts[COUNT_KEY[state]]++;
-    reports.push({ ...base, note: note ?? v.note ?? undated, state, runCreatedAt, deleted, atRisk });
+    reports.push({ ...base, note: combinedNote, state, runCreatedAt, deleted, atRisk });
   }
   const unarchived = reports.filter((r) => r.state === "missing" || r.state === "before-archive");
   const { retentionDays, retentionSource, cutoffIso, deletionDate } = window;
@@ -20981,6 +21348,7 @@ async function resolveProvenance(opts) {
     deletionDate,
     package: collected.package,
     registry: collected.registry,
+    ecosystem: collected.ecosystem ?? "npm",
     repo: scope ? `${scope.owner}/${scope.repo}` : null,
     versions: collected.versions.length,
     withProvenance,
@@ -21521,16 +21889,29 @@ async function preflightRun(api, backend, owner, repo) {
   }
 }
 async function provenanceRun(api, backend, owner, repo) {
-  const spec = getInput("package").trim();
+  const ecoRaw = input("ecosystem", "auto").trim().toLowerCase();
+  if (ecoRaw !== "auto" && ecoRaw !== "npm" && ecoRaw !== "pypi") {
+    throw new Error(`input "ecosystem" must be auto, npm, or pypi, got "${ecoRaw}"`);
+  }
+  const registry = getInput("registry").trim() || void 0;
+  const cwd = process.env.GITHUB_WORKSPACE || process.cwd();
+  const ecosystem = resolveEcosystem({ ecosystem: ecoRaw, registry, cwd });
+  let spec = getInput("package").trim();
   if (!spec) {
-    setFailed("mode: provenance needs a `package` input, e.g. `package: my-package`.");
-    return;
+    if (ecosystem === "pypi") {
+      spec = repo;
+    } else {
+      setFailed("mode: provenance needs a `package` input, e.g. `package: my-package`.");
+      return;
+    }
   }
   const retentionRaw = getInput("retention-days").trim();
   const retentionDays = retentionRaw === "" ? null : intInput("retention-days", 90, 1, 3650);
   const failOn = boolInput("fail-on-unarchived");
   const collected = await collectProvenance(spec, {
-    registry: input("registry", "https://registry.npmjs.org"),
+    ecosystem,
+    registry,
+    cwd,
     probeAll: boolInput("probe-all"),
     log: (m) => info(m),
     warn: (m) => warning(m)
