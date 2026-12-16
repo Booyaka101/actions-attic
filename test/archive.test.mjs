@@ -23,14 +23,19 @@ test('the SQLite index row counts match the JSONL line counts', async () => {
     const db = join(dir, 'attic.db');
     const result = buildIndex(FIXTURE, db);
 
-    const lines = { runs: 0, checks: 0, statuses: 0 };
-    for (const kind of ['runs', 'checks', 'statuses']) {
+    const lines = { runs: 0, checks: 0, statuses: 0, jobs: 0, steps: 0 };
+    for (const kind of ['runs', 'checks', 'statuses', 'jobs']) {
       for (const month of archiveMonths(FIXTURE, kind)) {
-        lines[kind] += parseJsonl(readFileSync(join(FIXTURE, kind, `${month}.jsonl`), 'utf8'), 'fixture').length;
+        const records = parseJsonl(readFileSync(join(FIXTURE, kind, `${month}.jsonl`), 'utf8'), 'fixture');
+        lines[kind] += records.length;
+        if (kind === 'jobs') for (const j of records) lines.steps += (j.steps ?? []).length;
       }
     }
 
-    assert.deepEqual({ runs: result.runs, checks: result.checks, statuses: result.statuses }, lines);
+    assert.deepEqual(
+      { runs: result.runs, checks: result.checks, statuses: result.statuses, jobs: result.jobs, steps: result.steps },
+      lines,
+    );
     assert.deepEqual(indexCounts(db), lines);
     assert.equal(lines.runs, 454);
     assert.ok(result.months.includes('2026-06'));
@@ -71,7 +76,8 @@ test('a schemaVersion 1 archive still reads, with the schema 2 fields null', asy
 
   const archive = await Archive.open(await FsBackend.open(FIXTURE), 'acme/widget');
   assert.equal(archive.manifest.schemaVersion, SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 2);
+  assert.equal(SCHEMA_VERSION, 3);
+  assert.equal(archive.manifest.counts.jobs, 0);
 
   const runs = await archive.readAll('runs');
   assert.equal(runs.length, 454);
@@ -101,7 +107,7 @@ test('a schema 2 record round-trips both new fields', async () => {
     await archive.finalize('seed');
 
     const reopened = await Archive.open(await FsBackend.open(dir), 'acme/widget');
-    assert.equal(reopened.manifest.schemaVersion, 2);
+    assert.equal(reopened.manifest.schemaVersion, SCHEMA_VERSION);
     const [stored] = await reopened.read('runs', '2026-09');
     assert.equal(stored.path, '.github/workflows/release.yml');
     assert.equal(stored.display_title, 'Release 1.2.1');
@@ -144,6 +150,72 @@ test('writing identical content twice does not report a change', async () => {
     assert.deepEqual((await backend.commit('one')).changed, ['runs/2026-01.jsonl']);
     backend.write('runs/2026-01.jsonl', '{"id":1}\n');
     assert.equal(await backend.commit('two'), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a schemaVersion 2 archive opens cleanly with counts.jobs defaulting to 0 and empty jobs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attic-v2-'));
+  try {
+    const backend = await FsBackend.open(dir);
+    backend.write(
+      'manifest.json',
+      JSON.stringify({
+        schemaVersion: 2,
+        repo: 'acme/widget',
+        backfillFrontier: null,
+        backfillComplete: true,
+        backfillOldestMonth: '2026-06',
+        backfillPartial: null,
+        highestRunId: 42,
+        lastRun: '2026-06-15T10:00:00Z',
+        months: ['2026-06'],
+        counts: { runs: 1, checks: 0, statuses: 0 },
+        generator: 'actions-attic',
+      }),
+    );
+    backend.write(
+      'runs/2026-06.jsonl',
+      `${JSON.stringify({
+        id: 42,
+        name: 'ci',
+        status: 'completed',
+        conclusion: 'success',
+        created_at: '2026-06-15T09:00:00Z',
+        updated_at: '2026-06-15T09:05:00Z',
+        run_started_at: '2026-06-15T09:00:00Z',
+        head_sha: 'c'.repeat(40),
+        head_branch: 'main',
+        event: 'push',
+        actor: 'octocat',
+        triggering_actor: 'octocat',
+        run_number: 1,
+        run_attempt: 1,
+        workflow_id: 9,
+        path: '.github/workflows/ci.yml',
+        display_title: 'Test v2 compat',
+        html_url: 'https://github.com/acme/widget/actions/runs/42',
+      })}\n`,
+    );
+    await backend.commit('seed v2');
+
+    const reopened = await Archive.open(await FsBackend.open(dir), 'acme/widget');
+    assert.equal(reopened.manifest.schemaVersion, SCHEMA_VERSION);
+    assert.equal(reopened.manifest.counts.jobs, 0);
+    assert.deepEqual(reopened.months(), ['2026-06']);
+    assert.deepEqual(await reopened.readAll('jobs'), []);
+    assert.deepEqual(await reopened.jobsForRun(42), []);
+    assert.equal((await reopened.jobsDone('2026-06')).size, 0);
+    assert.deepEqual(await reopened.recount(), { runs: 1, checks: 0, statuses: 0, jobs: 0 });
+    assert.equal(await reopened.countSteps(), 0);
+
+    const db = join(dir, 'attic.db');
+    const indexed = buildIndex(dir, db);
+    assert.equal(indexed.runs, 1);
+    assert.equal(indexed.jobs, 0);
+    assert.equal(indexed.steps, 0);
+    assert.deepEqual(indexCounts(db), { runs: 1, checks: 0, statuses: 0, jobs: 0, steps: 0 });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

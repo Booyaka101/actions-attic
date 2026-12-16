@@ -12,7 +12,7 @@
  */
 
 import { Api, BudgetExhausted, type RetentionSettings } from './api.js';
-import type { Archive, CheckRecord, RunRecord, StatusRecord } from './archive.js';
+import { type Archive, type CheckRecord, type RunRecord, type StatusRecord, runAttemptKey } from './archive.js';
 import { captureShas, captureWindow, makeContext } from './collect.js';
 import {
   type Month,
@@ -74,6 +74,15 @@ export interface PreflightOptions extends RetentionOptions {
   archive: Archive;
   /** Compare the complete visible run listing by ID instead of trusting equal counts. */
   verifyRuns?: boolean;
+  /** Estimate minimum API requests needed to archive workflow jobs for at-risk runs. */
+  withJobs?: boolean;
+}
+
+export interface JobEstimate {
+  archivedRunsWithJobs: number;
+  archivedRunsMissingJobs: number;
+  unarchivedRuns: number;
+  minJobRequests: number;
 }
 
 export interface PreflightResult extends Omit<RetentionWindow, 'repoCreatedAt'> {
@@ -82,6 +91,8 @@ export interface PreflightResult extends Omit<RetentionWindow, 'repoCreatedAt'> 
   atRisk: Tally;
   archived: Tally;
   unarchived: Tally & { total: number };
+  /** Present when `withJobs: true` was requested. */
+  jobs?: JobEstimate;
 }
 
 /** The raw `total_count` for one `created=` filter, capped at RUNS_COUNT_CAP. */
@@ -241,14 +252,21 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
       pendingShas.set(run.head_sha, month);
     }
   };
+  let archivedRunsWithJobs = 0;
+  let archivedRunsMissingJobs = 0;
   const archiveMonths = archive.months().filter((m) => m <= cutoffMonth);
   for (const month of archiveMonths) {
     const ids = new Set<number>();
     const done = await archive.shasDone(month);
+    const jobsDone = opts.withJobs ? await archive.jobsDone(month) : null;
     for (const run of await archive.read<RunRecord>('runs', month)) {
       if (run.created_at >= cutoffIso) continue;
       ids.add(run.id);
       queueSha(run, month, done);
+      if (jobsDone) {
+        if (jobsDone.has(runAttemptKey(run.id, run.run_attempt ?? 1))) archivedRunsWithJobs++;
+        else archivedRunsMissingJobs++;
+      }
     }
     archivedRunIds.set(month, ids);
     archived.runs += ids.size;
@@ -405,6 +423,16 @@ async function preflight(opts: PreflightOptions): Promise<PreflightResult> {
     },
     archived: { runs: archivedRuns, checks: archived.checks, statuses: archived.statuses },
     unarchived,
+    ...(opts.withJobs
+      ? {
+          jobs: {
+            archivedRunsWithJobs,
+            archivedRunsMissingJobs,
+            unarchivedRuns,
+            minJobRequests: archivedRunsMissingJobs + unarchivedRuns,
+          },
+        }
+      : {}),
   };
 }
 
@@ -445,9 +473,27 @@ export function formatPreflight(result: PreflightResult, nextCommand: string): s
     `at risk: ${tally(result.atRisk)}`,
     `already archived: ${tally(result.archived)}`,
   ];
+  if (result.jobs) {
+    const j = result.jobs;
+    lines.push(
+      `job requests estimate: at least ${plural(j.minJobRequests, 'API request')} ` +
+        `(${n(j.archivedRunsMissingJobs)} archived missing jobs, ${n(j.unarchivedRuns)} unarchived, ` +
+        `${n(j.archivedRunsWithJobs)} archived with jobs)`,
+    );
+  }
   if (result.runComparison === 'ids') lines.push(RUN_COMPARISON_NOTE);
   if (result.unarchived.total > 0) {
-    lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${nextCommand}`);
+    const hint =
+      result.jobs && result.jobs.minJobRequests > 0 && !nextCommand.includes('with-jobs')
+        ? `${nextCommand} --with-jobs`
+        : nextCommand;
+    lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${hint}`);
+  } else if (result.jobs && result.jobs.archivedRunsMissingJobs > 0) {
+    const hint = nextCommand.includes('with-jobs') ? nextCommand : `${nextCommand} --with-jobs`;
+    lines.push(
+      `Runs, checks, and statuses are archived, but ${plural(result.jobs.archivedRunsMissingJobs, 'archived run attempt')} ` +
+        `still need jobs. Run: ${hint}`,
+    );
   } else {
     const total = result.archived.runs + result.archived.checks + result.archived.statuses;
     lines.push(

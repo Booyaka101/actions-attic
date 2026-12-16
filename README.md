@@ -8,7 +8,7 @@
 
 GitHub tells you to export. It does not ship an exporter. This is one.
 
-actions-attic keeps a permanent, plain-text archive of a repository's workflow runs, check runs and commit statuses **inside the repository itself**, on a git ref of its own. No hosted service, no database to run, no credentials beyond the token the workflow already has.
+actions-attic keeps a permanent, plain-text archive of a repository's workflow runs, check runs, commit statuses, and optionally workflow jobs and steps **inside the repository itself**, on a git ref of its own. No hosted service, no database to run, no credentials beyond the token the workflow already has.
 
 Add this to `.github/workflows/attic.yml`:
 
@@ -44,7 +44,9 @@ out of the pull request base picker, and, importantly, out of `on: push` trigger
 | `runs/YYYY-MM.jsonl` | one line per workflow run **attempt**: `id`, `name`, `status`, `conclusion`, `created_at`, `updated_at`, `run_started_at`, `head_sha`, `head_branch`, `event`, `actor`, `triggering_actor`, `run_number`, `run_attempt`, `workflow_id`, `path`, `display_title`, `html_url` |
 | `checks/YYYY-MM.jsonl` | one line per check run: `id`, `name`, `status`, `conclusion`, `started_at`, `completed_at`, `head_sha`, `app` |
 | `statuses/YYYY-MM.jsonl` | one line per commit status: `id`, `head_sha`, `state`, `context`, `description`, `target_url`, `created_at`, `updated_at` |
+| `jobs/YYYY-MM.jsonl` | one line per workflow job (when `--with-jobs` / `with-jobs: true` is set): `id`, `run_id`, `run_attempt`, `node_id`, `name`, `status`, `conclusion`, `started_at`, `completed_at`, `runner_name`, `runner_group_name`, `labels`, `steps` (`name`, `status`, `conclusion`, `number`, `started_at`, `completed_at`) |
 | `shas/YYYY-MM.txt` | commits whose checks and statuses have been fetched, so a resumed run does not refetch them |
+| `jobs-done/YYYY-MM.txt` | `run_id:run_attempt` keys whose jobs have been fetched, so an interrupted run does not refetch completed attempts |
 | `manifest.json` | `schemaVersion`, `backfillFrontier`, `backfillComplete`, `backfillOldestMonth`, `backfillPartial`, `highestRunId`, `lastRun`, `months`, `counts` |
 
 JSONL, sorted, deduped. A month with no runs gets no file. A run that was re-attempted keeps every attempt as its own record.
@@ -62,9 +64,9 @@ actions-attic incremental <owner/repo>   append new runs only
 actions-attic pull <owner/repo>          copy an archive ref down into a local directory
 actions-attic preflight <owner/repo>     what the retention change will delete, and what is archived
 actions-attic provenance <package>       which npm or PyPI versions point provenance at a run, and is it archived
-actions-attic show-run <id>              print the archived record for one run id
+actions-attic show-run <id> [--jobs]     print the archived record (and jobs/steps, or --failed only)
 actions-attic build                      build a SQLite index over the archive
-actions-attic flake <workflow>           flake rate for one workflow
+actions-attic flake <workflow>           flake rate per workflow, --by-job, or --by-step (with p50/p95)
 actions-attic stats                      what the archive currently holds
 actions-attic runs                       archived runs as JSON lines
 ```
@@ -135,40 +137,150 @@ Archiving a small repository from a laptop, then indexing and reading it back:
 <details><summary>the same session as text</summary>
 
 ```
-$ npx actions-attic sync Booyaka101/runner-drift --archive ./attic --months 3
+$ npx actions-attic sync Booyaka101/runner-drift --with-jobs --months 4 --archive ./scratch/shots-attic
+backfilling 2026-12
+2026-12: fetching checks/statuses for 1 new commit
+2026-12: fetching jobs for 7 run attempts
+backfilling 2026-11
+2026-11: fetching checks/statuses for 1 new commit
+2026-11: fetching jobs for 13 run attempts
+backfilling 2026-10
+2026-10: fetching checks/statuses for 3 new commits
+2026-10: fetching jobs for 25 run attempts
 backfilling 2026-09
-2026-09: fetching checks/statuses for 12 new commits
-backfilling 2026-08
-2026-08: fetching checks/statuses for 26 new commits
-backfilling 2026-07
-attic: backfill 2026-07..2026-09 (84 runs)
-wrote 7 files to ./attic (84 runs, 322 checks, 0 statuses new)
-79 API requests used
+2026-09: fetching checks/statuses for 23 new commits
+2026-09: fetching jobs for 76 run attempts
+attic: backfill 2026-09..2026-12 (121 runs, 432 jobs)
+wrote 21 files to ./scratch/shots-attic (121 runs, 463 checks, 0 statuses, 432 jobs new)
+184 API requests used
 backfill complete
 
-$ npx actions-attic stats --archive ./attic
+$ npx actions-attic stats --archive ./scratch/shots-attic
   repository       Booyaka101/runner-drift
-  archive          ./attic
-  months           2026-08 .. 2026-09  (2)
-  runs             84
-  checks           322
+  archive          ./scratch/shots-attic
+  months           2026-09 .. 2026-12  (4)
+  runs             121
+  checks           463
   statuses         0
-  highest run id   34610056233
+  jobs             432
+  steps            4,076
+  highest run id   49531807607
   backfill         complete
-  last change      2026-09-13T14:22:09.130Z
-  schema           v2
+  last change      2026-12-16T15:55:33.944Z
+  schema           v3
 
-$ npx actions-attic build --archive ./attic
-indexed 84 runs, 322 checks, 0 statuses across 2 months into ./attic/attic.db
+$ npx actions-attic build --archive ./scratch/shots-attic
+indexed 121 runs, 463 checks, 0 statuses, 432 jobs (4,076 steps) across 4 months into ./scratch/shots-attic/attic.db
 
-$ npx actions-attic flake ci --archive ./attic
-ci: 44 runs, 41 success, 3 failure, flake rate 6.8% (peak 2026-08 at 9.7%)
+$ npx actions-attic flake ci --by-job --archive ./scratch/shots-attic
+ci: 8 jobs, 320 decided job runs
+  job                  runs  success  failure  failed  peak
+  test (macos-15)        44       42        2    4.5%  2026-09 (6.7%)
+  test (ubuntu-24.04)    44       42        2    4.5%  2026-09 (6.7%)
+  test (windows-2025)    44       42        2    4.5%  2026-09 (6.7%)
+  guard                  44       44        0    0.0%  -
+  live                   44       44        0    0.0%  -
+  runners                42       42        0    0.0%  -
+  actions                31       31        0    0.0%  -
+  migration              27       27        0    0.0%  -
+
+$ npx actions-attic flake ci --by-step --archive ./scratch/shots-attic
+ci: 80 steps, 3,033 decided step runs
+  job                  step                                                                runs  success  failure  failed  p50  p95  peak
+  test (windows-2025)  Run node --test                                                       44       42        2    4.5%   4s   6s  2026-09 (6.7%)
+  test (macos-15)      Run node --test                                                       44       42        2    4.5%   2s   4s  2026-09 (6.7%)
+  test (ubuntu-24.04)  Run node --test                                                       44       42        2    4.5%   2s   3s  2026-09 (6.7%)
+  test (windows-2025)  Runner image drift (composite action, local tarball)                  40       40        0    0.0%   8s  20s  -
+  test (windows-2025)  Runner image drift (published action, self-hosted case)               25       25        0    0.0%   2s  12s  -
+  test (windows-2025)  Run actions/checkout@v7                                               44       44        0    0.0%   6s  11s  -
+  ...
+
+$ npx actions-attic show-run 35512957109 --jobs --failed --archive ./scratch/shots-attic
+  id                 35512957109
+  name               ci
+  status             completed
+  conclusion         failure
+  created_at         2026-09-20T13:15:16Z
+  updated_at         2026-09-20T13:15:41Z
+  run_started_at     2026-09-20T13:15:16Z
+  head_sha           a6f73864e6d8b734385d43311ab51e98621859ff
+  head_branch        floating-label-migrations
+  event              pull_request
+  actor              Booyaka101
+  triggering_actor   Booyaka101
+  run_number         49
+  run_attempt        1
+  workflow_id        327495873
+  path               .github/workflows/ci.yml
+  display_title      1.4.0: the ubuntu-latest migration lane
+  html_url           https://github.com/Booyaka101/runner-drift/actions/runs/35512957109
+
+  3 jobs:
+    test (ubuntu-24.04)  [failure]  6s  runner: GitHub Actions 1000013946 (ubuntu-24.04)
+      4. [failure] Run node --test (2s)
+    test (windows-2025)  [failure]  21s  runner: GitHub Actions 1000013951 (windows-2025)
+      4. [failure] Run node --test (5s)
+    test (macos-15)  [failure]  9s  runner: GitHub Actions 1000013944 (macos-15)
+      4. [failure] Run node --test (3s)
+
+$ npx actions-attic preflight Booyaka101/runner-drift --with-jobs --retention-days 5 --archive ./scratch/shots-attic
+fetching checks/statuses for 26 commits not yet in the archive
+retention window: 5 days (--retention-days)
+from 2026-10-01, records created before 2026-12-11T15:55:46Z are deleted
+at risk: 168 runs, 655 check runs, 0 statuses
+already archived: 119 runs, 453 check runs, 0 statuses
+job requests estimate: at least 49 API requests (0 archived missing jobs, 49 unarchived, 119 archived with jobs)
+Unarchived and at risk: 49 runs, 202 check runs, 0 statuses. Run: actions-attic backfill Booyaka101/runner-drift --archive ./scratch/shots-attic --with-jobs
 ```
 
 </details>
 
 `pull` does the same for an archive the Action already wrote to a ref, so you never have to
 remember a refspec.
+
+### Archiving jobs, matrix flake rates, and step timings
+
+Pass `--with-jobs` (or `with-jobs: true` in the Action) to also archive per-job metadata,
+runner labels, and step timings (`1+` API call per run attempt, so it defaults to off).
+Interrupted runs checkpoint both `jobs/` and `jobs-done/`, and expired runs returning
+`404`/`410` are marked checked so they never stall a backfill.
+
+A real run against this repository (`Booyaka101/actions-attic`):
+
+```
+$ actions-attic sync Booyaka101/actions-attic --with-jobs --months 3 --archive ./attic
+backfilling 2026-12
+2026-12: fetching checks/statuses for 2 new commits
+2026-12: fetching jobs for 2 run attempts
+backfilling 2026-11
+2026-11: fetching checks/statuses for 4 new commits
+2026-11: fetching jobs for 4 run attempts
+backfilling 2026-10
+attic: backfill 2026-10..2026-12 (6 runs, 36 jobs)
+wrote 11 files to ./attic (6 runs, 36 checks, 0 statuses, 36 jobs new)
+21 API requests used
+backfill complete
+
+$ actions-attic build --archive ./attic
+indexed 6 runs, 36 checks, 0 statuses, 36 jobs (300 steps) across 2 months into ./attic/attic.db
+
+$ actions-attic flake ci --by-job --archive ./attic
+ci: 6 jobs, 36 decided job runs
+  job                          runs  success  failure  failed  peak
+  dist-is-current                 6        6        0    0.0%  -
+  pack                            6        6        0    0.0%  -
+  test (ubuntu-latest, 22.x)      6        6        0    0.0%  -
+  test (ubuntu-latest, 24.x)      6        6        0    0.0%  -
+  test (windows-latest, 22.x)     6        6        0    0.0%  -
+  test (windows-latest, 24.x)     6        6        0    0.0%  -
+```
+
+`flake --by-job` joins jobs to runs by `(run_id, run_attempt)` so jobs from other
+workflows never leak in, ignores cancelled/skipped jobs, and splits same-name matrix
+legs by runner labels whenever a single attempt has multiple jobs sharing a name.
+`flake --by-step` uses the same join and matrix splitting to report per-step failure
+rates alongside nearest-rank `p50` and `p95` step durations, and cannot be combined
+with `--by-job`.
 
 ## What is past this repository's retention cutoff?
 
@@ -234,6 +346,11 @@ Action's `preflight-json` output include `"runComparison": "ids"`.
 This check covers run IDs visible to the token, not individual re-run attempts or runs
 GitHub has already deleted. Check runs and commit statuses still use the per-commit lookup
 described above.
+
+Pass `--with-jobs` (or `with-jobs: true` with `mode: preflight`) to also estimate the
+minimum job API requests needed for at-risk runs (`archivedRunsMissingJobs + unarchivedRuns`),
+counting archived attempts present in `jobs-done/` vs missing. When `--with-jobs` is off,
+preflight makes zero extra reads and omits `jobs` from `--json`.
 
 The Action runs it on a schedule with `mode: preflight`:
 
@@ -417,7 +534,26 @@ run 1 is not in the archive at ./attic
 ```
 
 The second command exited 1. `--attempt` picks one of several archived attempts, defaulting
-to the highest, and `--json` prints the record exactly as stored.
+to the highest, `--jobs` prints each archived job, runner, duration, and step timing,
+`--failed` (with `--jobs`) filters down to failed jobs and failing steps (falling back
+to all steps if a failed job has no failing steps), and `--json` prints the record
+(with `jobs` attached when `--jobs` is passed) exactly as stored.
+
+```
+$ actions-attic show-run 48225668343 --jobs --archive ./attic
+  id                 48225668343
+  name               ci
+  ...
+  6 jobs:
+    dist-is-current  [success]  10s  runner: GitHub Actions 1000026063 (ubuntu-latest)
+      1. [success] Set up job (1s)
+      2. [success] Run actions/checkout@v7 (1s)
+      3. [success] Run actions/setup-node@v7 (1s)
+      4. [success] Run npm ci (2s)
+      5. [success] Run npm run build (1s)
+      6. [success] dist/ must match the committed bundle (0s)
+      ...
+```
 
 What `provenance` hands you is a URL, not an id, so `show-run` takes either:
 
@@ -453,6 +589,7 @@ fields `null`; nothing needs to be rewalked.
 | `max-pages` | `50` | Page ceiling for an incremental catch-up |
 | `repository` | current repo | Read another repository's history. The branch is always written to the repo running the workflow, which is the only one `github.token` can write to. |
 | `skip-checks` / `skip-statuses` | `false` | Runs-only archiving, much cheaper |
+| `with-jobs` | `false` | Archive workflow jobs and step timings (`1+` API call per run attempt); with `mode: preflight`, estimate job request budget |
 | `retention-days` | read from the API | Preflight and provenance: override the retention window |
 | `fail-on-unarchived` | `false` | Preflight and provenance: fail the step while at-risk records are unarchived |
 | `ecosystem` | `auto` | Provenance only: package ecosystem (`auto`, `npm`, or `pypi`) |
@@ -460,7 +597,7 @@ fields `null`; nothing needs to be rewalked.
 | `registry` | npmjs.org / pypi.org | Provenance only: read from a custom registry or mirror instead |
 | `probe-all` | `false` | Provenance only: ask the provenance endpoint about every version, not only the advertised ones |
 
-Outputs: `runs-added`, `checks-added`, `statuses-added`, `committed`, `commit-sha`, `backfill-frontier`, `backfill-complete`, `requests-used`, `branch`. Preflight sets `retention-days`, `retention-source`, `unarchived-total` and `preflight-json`. Provenance sets the same three, with `unarchived-total` counting referenced runs due for deletion, plus `provenance-json`.
+Outputs: `runs-added`, `checks-added`, `statuses-added`, `jobs-added`, `committed`, `commit-sha`, `backfill-frontier`, `backfill-complete`, `requests-used`, `branch`. Preflight sets `retention-days`, `retention-source`, `unarchived-total` and `preflight-json`. Provenance sets the same three, with `unarchived-total` counting referenced runs due for deletion, plus `provenance-json`.
 
 ## How it stays inside the rate limit
 
@@ -493,12 +630,17 @@ git restore --source refs/attic/archive --worktree -- .   # or: git cat-file -p 
 Each run also prints a `github.com/<owner>/<repo>/tree/<sha>` link, and sets it as the `archive-url`
 output, so the archive is still one click away in the browser.
 
-`build` produces a SQLite database (`runs`, `checks`, `statuses`, `meta`) using Node's built-in `node:sqlite`, indexed on name, conclusion, created_at and head_sha. Query it with anything that speaks SQLite:
+`build` produces a SQLite database (`runs`, `checks`, `statuses`, `jobs`, `steps`, `meta`) using Node's built-in `node:sqlite`, indexed on name, conclusion, created_at, head_sha and run_id. Archives without `jobs/` leave `jobs` and `steps` empty without failing. Query it with anything that speaks SQLite:
 
 ```sql
 SELECT name, COUNT(*) AS runs, ROUND(100.0 * SUM(conclusion='failure') / COUNT(*), 1) AS pct_failed
 FROM runs WHERE conclusion IN ('success','failure') AND month >= '2026-01'
 GROUP BY name ORDER BY pct_failed DESC;
+
+SELECT j.name AS job, s.name AS step, COUNT(*) AS failures
+FROM steps s JOIN jobs j ON j.id = s.job_id
+WHERE s.conclusion = 'failure'
+GROUP BY j.name, s.name ORDER BY failures DESC;
 ```
 
 The JSONL is plain text, so `grep`, `jq` and `git log` work on it directly. That is the point: the archive outlives this tool.
@@ -506,7 +648,8 @@ The JSONL is plain text, so `grep`, `jq` and `git log` work on it directly. That
 ## Limitations
 
 - **Single repository per archive.** No org-wide rollup.
-- **No log text.** Job logs are a much larger retention problem and are out of scope; this archives the run, check and status metadata.
+- **No log text.** Job logs are a much larger retention problem and are out of scope; this archives run, check, status, job, and step metadata.
+- **Job backfill is opt-in.** `--with-jobs` (`with-jobs: true`) defaults to off because fetching jobs adds `1+` API call per run attempt. To backfill jobs onto an existing archive whose runs were already captured without `--with-jobs`, run `backfill --with-jobs`.
 - **No artifacts.**
 - `provenance` reads npm and PyPI (PEP 740). Other registries publish attestations in their own shapes, and only the
   GitHub Actions build type is parsed (SLSA v1 and v0.2 on npm; `PyPI Publish v1` Fulcio certificates and SLSA v1 on PyPI), so a

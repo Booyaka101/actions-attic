@@ -4,9 +4,17 @@ import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { Api, BudgetExhausted, HttpError, NetworkError, runReport } from './api.js';
-import { Archive, type RunRecord } from './archive.js';
+import { Archive, type JobRecord, type RunRecord } from './archive.js';
 import { FsBackend, RefBackend, normalizeRef } from './backend.js';
-import { computeFlake, formatFlake } from './flake.js';
+import {
+  computeFlake,
+  computeJobFlake,
+  computeStepFlake,
+  formatDuration,
+  formatFlake,
+  formatJobFlake,
+  formatStepFlake,
+} from './flake.js';
 import { buildIndex } from './index.js';
 import { assertMonth } from './months.js';
 import { formatPreflight, resolveRetention, runPreflight } from './preflight.js';
@@ -56,6 +64,7 @@ FETCH OPTIONS (sync, backfill, incremental)
   --max-pages <n>            Page ceiling for an incremental catch-up (default: 50)
   --no-checks                Skip check runs
   --no-statuses              Skip commit statuses
+  --with-jobs                Archive workflow jobs and steps (1+ API call per run attempt)
   --ref <ref>                Archive ref for \`pull\`, \`preflight\` and \`provenance\` (default: refs/attic/archive)
   --api <url>                API base URL (default: https://api.github.com)
 
@@ -64,6 +73,7 @@ PREFLIGHT OPTIONS
   --verify-runs             List and compare workflow run IDs even when counts match
   --fail-on-unarchived       Exit 1 when anything at risk is not archived yet
   --archive <dir>            Compare against a local archive directory instead of the archive ref
+  --with-jobs                Estimate minimum API requests to archive jobs for at-risk runs
 
 PROVENANCE OPTIONS
   --ecosystem <name>         Package ecosystem: npm, pypi, or auto (default: auto)
@@ -78,11 +88,15 @@ PROVENANCE OPTIONS
 SHOW-RUN OPTIONS
   <id>                       A run id, or the run URL a dangling provenance pointer names
   --attempt <n>              Which attempt to print (default: the highest archived)
+  --jobs                     Print archived jobs, runners, durations, and steps for this run
+  --failed                   With --jobs, show only failed jobs and failing steps
 
 READ OPTIONS
   --since <YYYY-MM>          Earliest month to include
   --until <YYYY-MM>          Latest month to include
   --workflow <name>          Filter runs by workflow name
+  --by-job                   Break down \`flake\` rates per job (handles matrix jobs)
+  --by-step                  Break down \`flake\` rates and p50/p95 durations per step
   --min-runs <n>             Minimum decided runs for a month to count as the peak (default: 1)
   --out <file>               Database path for \`build\` (default: <archive>/attic.db)
   --json                     Machine-readable output
@@ -106,6 +120,8 @@ interface Args {
   flags: Map<string, string | boolean>;
 }
 
+const BOOLEAN_FLAGS = new Set(['with-jobs', 'jobs', 'by-job', 'failed', 'by-step']);
+
 export function parseArgs(argv: string[]): Args {
   const positional: string[] = [];
   const flags = new Map<string, string | boolean>();
@@ -123,7 +139,7 @@ export function parseArgs(argv: string[]): Args {
       }
       const name = arg.slice(2);
       const next = argv[i + 1];
-      if (name.startsWith('no-')) {
+      if (name.startsWith('no-') || BOOLEAN_FLAGS.has(name)) {
         flags.set(name, true);
         continue;
       }
@@ -141,6 +157,14 @@ export function parseArgs(argv: string[]): Args {
     positional.push(arg);
   }
   return { command: positional[0] ?? null, positional: positional.slice(1), flags };
+}
+
+function boolFlag(args: Args, name: string): boolean {
+  const value = args.flags.get(name);
+  if (value === undefined) return false;
+  if (value === true || value === 'true') return true;
+  if (value === 'false') return false;
+  throw new UsageError(`--${name} must be true or false, got "${String(value)}"`);
 }
 
 function str(args: Args, name: string, fallback: string): string {
@@ -242,6 +266,7 @@ async function cmdSync(args: Args, mode: Mode): Promise<number> {
   const { owner, repo } = requireRepo(args);
   const dir = resolve(str(args, 'archive', 'attic'));
   const api = githubApi(args, resolveToken(args));
+  const withJobs = boolFlag(args, 'with-jobs') && args.flags.get('no-jobs') !== true;
 
   const summary = await runArchive({
     api,
@@ -253,6 +278,7 @@ async function cmdSync(args: Args, mode: Mode): Promise<number> {
     maxPages: int(args, 'max-pages', 50, 1, 1000),
     skipChecks: args.flags.get('no-checks') === true,
     skipStatuses: args.flags.get('no-statuses') === true,
+    withJobs,
     log: (m) => process.stderr.write(`${m}\n`),
     warn: (m) => process.stderr.write(`warning: ${m}\n`),
   });
@@ -267,6 +293,7 @@ async function cmdSync(args: Args, mode: Mode): Promise<number> {
     plural(summary.runs, 'run'),
     plural(summary.checks, 'check'),
     plural(summary.statuses, 'status', 'statuses'),
+    ...(withJobs || summary.jobs > 0 ? [plural(summary.jobs, 'job')] : []),
   ].join(', ');
   process.stdout.write(
     summary.commit
@@ -303,7 +330,7 @@ function jsonSummary(summary: Awaited<ReturnType<typeof runArchive>>, dir: strin
     message: summary.message,
     committed: summary.commit !== null,
     changedFiles: summary.commit?.changed ?? [],
-    added: { runs: summary.runs, checks: summary.checks, statuses: summary.statuses },
+    added: { runs: summary.runs, checks: summary.checks, statuses: summary.statuses, jobs: summary.jobs },
     requests: summary.requests,
     backfillFrontier: summary.frontier,
     backfillFinished: summary.backfill?.finished ?? null,
@@ -388,6 +415,7 @@ async function cmdPreflight(args: Args): Promise<number> {
     repo,
     retentionDays,
     verifyRuns,
+    withJobs: boolFlag(args, 'with-jobs'),
     log: (m) => process.stderr.write(`${m}\n`),
     warn: (m) => process.stderr.write(`warning: ${m}\n`),
   });
@@ -526,6 +554,10 @@ async function cmdShowRun(args: Args): Promise<number> {
   const id = fromUrl ? fromUrl.runId : Number(raw);
   if (!Number.isSafeInteger(id) || id <= 0) throw new UsageError(`run id must be a positive integer, got "${raw}"`);
 
+  const showJobs = boolFlag(args, 'jobs');
+  const failedOnly = boolFlag(args, 'failed');
+  if (failedOnly && !showJobs) throw new UsageError('--failed requires --jobs');
+
   const dir = resolve(str(args, 'archive', 'attic'));
   const { archive } = await openArchive(dir);
   const attempts = await archive.runAttempts(id);
@@ -544,14 +576,71 @@ async function cmdShowRun(args: Args): Promise<number> {
     return 1;
   }
 
+  const attemptNum = record.run_attempt ?? 1;
+  const archivedJobs = showJobs ? await archive.jobsForRun(id, attemptNum) : [];
+  const jobs = failedOnly ? filterFailedJobs(archivedJobs) : archivedJobs;
+
   if (args.flags.get('json') === true) {
-    process.stdout.write(`${JSON.stringify(record, null, 2)}\n`);
+    const payload = showJobs ? { ...record, jobs } : record;
+    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     return 0;
   }
   const rows = Object.entries(record).map(([key, value]) => [key, value === null ? '-' : String(value)]);
   process.stdout.write(`${table(rows as [string, string][])}\n`);
   if (held.length > 1) process.stdout.write(`  ${plural(held.length, 'attempt')} archived: ${held.join(', ')}\n`);
+  if (showJobs) {
+    const emptyReason = failedOnly && archivedJobs.length > 0 ? 'failed' : 'archived';
+    process.stdout.write(`\n${formatRunJobs(jobs, id, attemptNum, emptyReason)}\n`);
+  }
   return 0;
+}
+
+function formatSpan(startedAt: string | null, completedAt: string | null): string {
+  if (!startedAt || !completedAt) return '-';
+  const start = Date.parse(startedAt);
+  const end = Date.parse(completedAt);
+  return formatDuration(Number.isFinite(start) && Number.isFinite(end) && end >= start ? (end - start) / 1000 : null);
+}
+
+function formatRunner(job: JobRecord): string {
+  const labels = job.labels.length ? job.labels.join(', ') : '';
+  if (job.runner_name && labels) return `${job.runner_name} (${labels})`;
+  return job.runner_name ?? (labels || '-');
+}
+
+function filterFailedJobs(jobs: JobRecord[]): JobRecord[] {
+  const failed: JobRecord[] = [];
+  for (const job of jobs) {
+    const failedSteps = job.steps.filter((s) => s.conclusion === 'failure');
+    if (job.conclusion !== 'failure' && failedSteps.length === 0) continue;
+    failed.push(failedSteps.length > 0 ? { ...job, steps: failedSteps } : job);
+  }
+  return failed;
+}
+
+function formatRunJobs(jobs: JobRecord[], runId: number, attempt: number, emptyReason: 'archived' | 'failed' = 'archived'): string {
+  if (jobs.length === 0) {
+    return emptyReason === 'failed'
+      ? `  no failed jobs in run ${runId} attempt ${attempt}`
+      : `  no jobs archived for run ${runId} attempt ${attempt}`;
+  }
+  const lines = [`  ${plural(jobs.length, 'job')}:`];
+  for (const job of jobs) {
+    const outcome = job.conclusion ?? job.status ?? '-';
+    const duration = formatSpan(job.started_at, job.completed_at);
+    lines.push(`    ${job.name ?? '(unnamed)'}  [${outcome}]  ${duration}  runner: ${formatRunner(job)}`);
+    const steps = [...job.steps].sort((a, b) => a.number - b.number);
+    if (steps.length === 0) {
+      lines.push('      (no steps)');
+      continue;
+    }
+    for (const step of steps) {
+      const stepOutcome = step.conclusion ?? step.status ?? '-';
+      const stepDuration = formatSpan(step.started_at, step.completed_at);
+      lines.push(`      ${step.number}. [${stepOutcome}] ${step.name ?? '(unnamed)'} (${stepDuration})`);
+    }
+  }
+  return lines.join('\n');
 }
 
 async function cmdBuild(args: Args): Promise<number> {
@@ -565,8 +654,8 @@ async function cmdBuild(args: Args): Promise<number> {
   }
   process.stdout.write(
     `indexed ${plural(result.runs, 'run')}, ${plural(result.checks, 'check')}, ` +
-      `${plural(result.statuses, 'status', 'statuses')} across ${plural(result.months.length, 'month')} ` +
-      `into ${display(out)}\n`,
+      `${plural(result.statuses, 'status', 'statuses')}, ${plural(result.jobs, 'job')} (${plural(result.steps, 'step')}) ` +
+      `across ${plural(result.months.length, 'month')} into ${display(out)}\n`,
   );
   return 0;
 }
@@ -582,12 +671,47 @@ async function cmdFlake(args: Args): Promise<number> {
   if (!workflow || typeof workflow !== 'string') {
     throw new UsageError('flake needs a workflow name, e.g. `actions-attic flake build-linux`');
   }
-  const report = computeFlake(await loadRuns(args), {
+  const byJob = boolFlag(args, 'by-job');
+  const byStep = boolFlag(args, 'by-step');
+  if (byJob && byStep) {
+    throw new UsageError('--by-job and --by-step cannot be used together');
+  }
+  const flakeOpts = {
     workflow,
     since: month(args, 'since'),
     until: month(args, 'until'),
     minRuns: int(args, 'min-runs', 1, 1, 1_000_000),
-  });
+  };
+
+  if (byJob || byStep) {
+    const dir = resolve(str(args, 'archive', 'attic'));
+    const { archive } = await openArchive(dir);
+    const [runs, jobs] = await Promise.all([
+      archive.readAll<RunRecord>('runs'),
+      archive.readAll<JobRecord>('jobs'),
+    ]);
+    const report = byStep ? computeStepFlake(runs, jobs, flakeOpts) : computeJobFlake(runs, jobs, flakeOpts);
+    if (args.flags.get('json') === true) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+      return 0;
+    }
+    if (report.matchedRuns === 0) {
+      process.stdout.write(`${workflow}: no completed runs in the selected window.\n${suggest(workflow, report.candidates)}\n`);
+      return 1;
+    }
+    if (report.runs === 0) {
+      const noun = byStep ? 'steps' : 'jobs';
+      process.stdout.write(
+        `${report.workflow}: no archived ${noun} in the selected window (${plural(report.matchedRuns, 'matching run')} found). Re-sync with --with-jobs to archive job details.\n`,
+      );
+      return 1;
+    }
+    const formatted = 'steps' in report ? formatStepFlake(report) : formatJobFlake(report);
+    process.stdout.write(`${formatted}\n`);
+    return 0;
+  }
+
+  const report = computeFlake(await loadRuns(args), flakeOpts);
 
   if (args.flags.get('json') === true) {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
@@ -628,9 +752,10 @@ async function cmdStats(args: Args): Promise<number> {
   // Reading a directory is free, so always report what is really on disk rather
   // than trusting the manifest's running total.
   const actual = await archive.recount();
+  const steps = await archive.countSteps();
 
   if (args.flags.get('json') === true) {
-    process.stdout.write(`${JSON.stringify({ ...m, archive: dir, actualCounts: actual }, null, 2)}\n`);
+    process.stdout.write(`${JSON.stringify({ ...m, archive: dir, actualCounts: { ...actual, steps } }, null, 2)}\n`);
     return 0;
   }
 
@@ -646,6 +771,8 @@ async function cmdStats(args: Args): Promise<number> {
     ['runs', count(actual.runs, m.counts.runs)],
     ['checks', count(actual.checks, m.counts.checks)],
     ['statuses', count(actual.statuses, m.counts.statuses)],
+    ['jobs', count(actual.jobs, m.counts.jobs)],
+    ['steps', steps.toLocaleString('en-US')],
     ['highest run id', m.highestRunId === null ? '-' : String(m.highestRunId)],
     ['backfill', backfill],
     ['last change', m.lastRun ?? '-'],

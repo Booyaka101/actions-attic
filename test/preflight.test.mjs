@@ -106,6 +106,7 @@ async function preflight({
   warn = quiet,
   maxRequests = 500,
   verifyRuns = false,
+  withJobs,
   ...gh
 } = {}) {
   const { fetchImpl, calls } = github(gh);
@@ -118,6 +119,7 @@ async function preflight({
     repo: 'widget',
     retentionDays,
     verifyRuns,
+    withJobs,
     now,
     log,
     warn,
@@ -747,4 +749,115 @@ test('the retention phrase agrees with its number and names the source in words'
   assert.equal(retentionPhrase({ retentionDays: 1, retentionSource: 'flag' }), '1 day (--retention-days)');
   assert.equal(retentionPhrase({ retentionDays: 90, retentionSource: 'api' }), '90 days (repository setting)');
   assert.equal(retentionPhrase({ retentionDays: 400, retentionSource: 'default' }), '400 days (GitHub default)');
+});
+
+test('withJobs: false omits result.jobs and makes zero extra requests', async () => {
+  const remote = [run(1, '2026-01-05T00:00:00Z', 'aaa')];
+  const files = {
+    'runs/2026-01.jsonl': jsonl([remote[0]]),
+    'shas/2026-01.txt': 'aaa\n',
+  };
+  const off = await preflight({ runs: remote, files });
+  const explicitFalse = await preflight({ runs: remote, files, withJobs: false });
+  assert.equal('jobs' in off.result, false);
+  assert.equal('jobs' in explicitFalse.result, false);
+  assert.equal(off.calls.length, 3);
+  assert.equal(explicitFalse.calls.length, 3);
+  assert.doesNotMatch(formatPreflight(explicitFalse.result, 'actions-attic backfill acme/widget'), /job requests estimate/);
+});
+
+test('withJobs: true counts archived attempts with and missing jobs plus unarchived runs', async () => {
+  const r1 = run(1, '2026-01-05T00:00:00Z', 'aaa');
+  const r2a1 = { ...run(2, '2026-01-06T00:00:00Z', 'bbb'), run_attempt: null };
+  const r2a2 = { ...run(2, '2026-01-06T00:00:00Z', 'bbb'), run_attempt: 2 };
+  const r3 = run(3, '2026-02-07T00:00:00Z', 'ccc');
+  const afterCutoff = run(4, CUTOFF_90, 'ddd');
+  const remote = [r1, r2a1, r3, afterCutoff];
+  const { result, calls } = await preflight({
+    runs: remote,
+    repoCreated: '2026-01-01T00:00:00Z',
+    withJobs: true,
+    files: {
+      'runs/2026-01.jsonl': jsonl([r1, r2a1, r2a2]),
+      'runs/2026-06.jsonl': jsonl([afterCutoff]),
+      'shas/2026-01.txt': 'aaa\nbbb\n',
+      'shas/2026-06.txt': 'ddd\n',
+      'jobs-done/2026-01.txt': '1:1\n2:2\n',
+    },
+    checksBySha: { ccc: [] },
+    statusesBySha: { ccc: [] },
+  });
+
+  // r1 (1:1) and r2a2 (2:2) are in jobs-done; r2a1 (2:1) is missing jobs; afterCutoff is >= cutoffIso; r3 is unarchived.
+  assert.deepEqual(result.jobs, {
+    archivedRunsWithJobs: 2,
+    archivedRunsMissingJobs: 1,
+    unarchivedRuns: 1,
+    minJobRequests: 2,
+  });
+  assert.equal(result.unarchived.runs, 1);
+  // No extra requests over normal preflight.
+  const without = await preflight({
+    runs: remote,
+    repoCreated: '2026-01-01T00:00:00Z',
+    withJobs: false,
+    files: {
+      'runs/2026-01.jsonl': jsonl([r1, r2a1, r2a2]),
+      'runs/2026-06.jsonl': jsonl([afterCutoff]),
+      'shas/2026-01.txt': 'aaa\nbbb\n',
+      'shas/2026-06.txt': 'ddd\n',
+      'jobs-done/2026-01.txt': '1:1\n2:2\n',
+    },
+    checksBySha: { ccc: [] },
+    statusesBySha: { ccc: [] },
+  });
+  assert.equal(calls.length, without.calls.length);
+
+  const text = formatPreflight(result, 'actions-attic backfill acme/widget');
+  assert.match(
+    text,
+    /job requests estimate: at least 2 API requests \(1 archived missing jobs, 1 unarchived, 2 archived with jobs\)/,
+  );
+  assert.match(text, /Run: actions-attic backfill acme\/widget --with-jobs/);
+});
+
+test('withJobs: true suggests --with-jobs when runs are archived without jobs even if unarchived.total is 0', async () => {
+  const r1 = run(1, '2026-01-05T00:00:00Z', 'aaa');
+  const r2 = run(2, '2026-01-06T00:00:00Z', 'bbb');
+  const { result } = await preflight({
+    runs: [r1, r2],
+    withJobs: true,
+    files: {
+      'runs/2026-01.jsonl': jsonl([r1, r2]),
+      'shas/2026-01.txt': 'aaa\nbbb\n',
+      'jobs-done/2026-01.txt': '1:1\n',
+    },
+  });
+  assert.equal(result.unarchived.total, 0);
+  assert.deepEqual(result.jobs, {
+    archivedRunsWithJobs: 1,
+    archivedRunsMissingJobs: 1,
+    unarchivedRuns: 0,
+    minJobRequests: 1,
+  });
+  const text = formatPreflight(result, 'actions-attic backfill acme/widget');
+  assert.match(
+    text,
+    /job requests estimate: at least 1 API request \(1 archived missing jobs, 0 unarchived, 1 archived with jobs\)/,
+  );
+  assert.match(text, /1 archived run attempt still need jobs\. Run: actions-attic backfill acme\/widget --with-jobs/);
+
+  // When all archived runs already have jobs, Nothing at risk is still reported.
+  const complete = await preflight({
+    runs: [r1, r2],
+    withJobs: true,
+    files: {
+      'runs/2026-01.jsonl': jsonl([r1, r2]),
+      'shas/2026-01.txt': 'aaa\nbbb\n',
+      'jobs-done/2026-01.txt': '1:1\n2:1\n',
+    },
+  });
+  const completeText = formatPreflight(complete.result, 'actions-attic backfill acme/widget');
+  assert.match(completeText, /job requests estimate: at least 0 API requests/);
+  assert.match(completeText, /Nothing at risk\. 2 records already in the attic\./);
 });

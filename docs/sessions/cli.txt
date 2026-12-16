@@ -1,29 +1,95 @@
 # actions-attic: archive a repository, index it, read it back
-$ npx actions-attic sync Booyaka101/runner-drift --archive ./attic --months 3
+$ npx actions-attic sync Booyaka101/runner-drift --with-jobs --months 4 --archive ./scratch/shots-attic
+backfilling 2026-12
+2026-12: fetching checks/statuses for 1 new commit
+2026-12: fetching jobs for 7 run attempts
+backfilling 2026-11
+2026-11: fetching checks/statuses for 1 new commit
+2026-11: fetching jobs for 13 run attempts
+backfilling 2026-10
+2026-10: fetching checks/statuses for 3 new commits
+2026-10: fetching jobs for 25 run attempts
 backfilling 2026-09
-2026-09: fetching checks/statuses for 12 new commits
-backfilling 2026-08
-2026-08: fetching checks/statuses for 26 new commits
-backfilling 2026-07
-attic: backfill 2026-07..2026-09 (84 runs)
-wrote 7 files to ./attic (84 runs, 322 checks, 0 statuses new)
-79 API requests used
+2026-09: fetching checks/statuses for 23 new commits
+2026-09: fetching jobs for 76 run attempts
+attic: backfill 2026-09..2026-12 (121 runs, 432 jobs)
+wrote 21 files to ./scratch/shots-attic (121 runs, 463 checks, 0 statuses, 432 jobs new)
+184 API requests used
 backfill complete
 
-$ npx actions-attic stats --archive ./attic
+$ npx actions-attic stats --archive ./scratch/shots-attic
   repository       Booyaka101/runner-drift
-  archive          ./attic
-  months           2026-08 .. 2026-09  (2)
-  runs             84
-  checks           322
+  archive          ./scratch/shots-attic
+  months           2026-09 .. 2026-12  (4)
+  runs             121
+  checks           463
   statuses         0
-  highest run id   34610056233
+  jobs             432
+  steps            4,076
+  highest run id   49531807607
   backfill         complete
-  last change      2026-09-13T14:22:09.130Z
-  schema           v2
+  last change      2026-12-16T15:55:33.944Z
+  schema           v3
 
-$ npx actions-attic build --archive ./attic
-indexed 84 runs, 322 checks, 0 statuses across 2 months into ./attic/attic.db
+$ npx actions-attic build --archive ./scratch/shots-attic
+indexed 121 runs, 463 checks, 0 statuses, 432 jobs (4,076 steps) across 4 months into ./scratch/shots-attic/attic.db
 
-$ npx actions-attic flake ci --archive ./attic
-ci: 44 runs, 41 success, 3 failure, flake rate 6.8% (peak 2026-08 at 9.7%)
+$ npx actions-attic flake ci --by-job --archive ./scratch/shots-attic
+ci: 8 jobs, 320 decided job runs
+  job                  runs  success  failure  failed  peak
+  test (macos-15)        44       42        2    4.5%  2026-09 (6.7%)
+  test (ubuntu-24.04)    44       42        2    4.5%  2026-09 (6.7%)
+  test (windows-2025)    44       42        2    4.5%  2026-09 (6.7%)
+  guard                  44       44        0    0.0%  -
+  live                   44       44        0    0.0%  -
+  runners                42       42        0    0.0%  -
+  actions                31       31        0    0.0%  -
+  migration              27       27        0    0.0%  -
+
+$ npx actions-attic flake ci --by-step --archive ./scratch/shots-attic
+ci: 80 steps, 3,033 decided step runs
+  job                  step                                                                runs  success  failure  failed  p50  p95  peak
+  test (windows-2025)  Run node --test                                                       44       42        2    4.5%   4s   6s  2026-09 (6.7%)
+  test (macos-15)      Run node --test                                                       44       42        2    4.5%   2s   4s  2026-09 (6.7%)
+  test (ubuntu-24.04)  Run node --test                                                       44       42        2    4.5%   2s   3s  2026-09 (6.7%)
+  test (windows-2025)  Runner image drift (composite action, local tarball)                  40       40        0    0.0%   8s  20s  -
+  test (windows-2025)  Runner image drift (published action, self-hosted case)               25       25        0    0.0%   2s  12s  -
+  test (windows-2025)  Run actions/checkout@v7                                               44       44        0    0.0%   6s  11s  -
+  ...
+
+$ npx actions-attic show-run 35512957109 --jobs --failed --archive ./scratch/shots-attic
+  id                 35512957109
+  name               ci
+  status             completed
+  conclusion         failure
+  created_at         2026-09-20T13:15:16Z
+  updated_at         2026-09-20T13:15:41Z
+  run_started_at     2026-09-20T13:15:16Z
+  head_sha           a6f73864e6d8b734385d43311ab51e98621859ff
+  head_branch        floating-label-migrations
+  event              pull_request
+  actor              Booyaka101
+  triggering_actor   Booyaka101
+  run_number         49
+  run_attempt        1
+  workflow_id        327495873
+  path               .github/workflows/ci.yml
+  display_title      1.4.0: the ubuntu-latest migration lane
+  html_url           https://github.com/Booyaka101/runner-drift/actions/runs/35512957109
+
+  3 jobs:
+    test (ubuntu-24.04)  [failure]  6s  runner: GitHub Actions 1000013946 (ubuntu-24.04)
+      4. [failure] Run node --test (2s)
+    test (windows-2025)  [failure]  21s  runner: GitHub Actions 1000013951 (windows-2025)
+      4. [failure] Run node --test (5s)
+    test (macos-15)  [failure]  9s  runner: GitHub Actions 1000013944 (macos-15)
+      4. [failure] Run node --test (3s)
+
+$ npx actions-attic preflight Booyaka101/runner-drift --with-jobs --retention-days 5 --archive ./scratch/shots-attic
+fetching checks/statuses for 26 commits not yet in the archive
+retention window: 5 days (--retention-days)
+from 2026-10-01, records created before 2026-12-11T15:55:46Z are deleted
+at risk: 168 runs, 655 check runs, 0 statuses
+already archived: 119 runs, 453 check runs, 0 statuses
+job requests estimate: at least 49 API requests (0 archived missing jobs, 49 unarchived, 119 archived with jobs)
+Unarchived and at risk: 49 runs, 202 check runs, 0 statuses. Run: actions-attic backfill Booyaka101/runner-drift --archive ./scratch/shots-attic --with-jobs

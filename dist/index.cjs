@@ -19727,34 +19727,50 @@ function currentMonth(now = /* @__PURE__ */ new Date()) {
 }
 
 // src/archive.ts
-var SCHEMA_VERSION = 2;
+var SCHEMA_VERSION = 3;
+function runAttemptKey(runId, attempt = 1) {
+  return `${runId}:${attempt}`;
+}
 var KEYS = {
   // A re-attempt reuses the run id, so the attempt number is part of the identity.
-  runs: (r) => `${r.id}:${r.run_attempt ?? 1}`,
+  runs: (r) => runAttemptKey(r.id, r.run_attempt ?? 1),
   checks: (r) => String(r.id),
-  statuses: (r) => String(r.id)
+  statuses: (r) => String(r.id),
+  jobs: (r) => String(r.id)
 };
 var FILL = {
   runs: (r) => {
     r.path ??= null;
     r.display_title ??= null;
+  },
+  jobs: (r) => {
+    r.node_id ??= null;
+    r.runner_name ??= null;
+    r.runner_group_name ??= null;
+    r.labels ??= [];
+    r.steps ??= [];
   }
 };
 var SORT_KEYS = {
   runs: (r) => `${r.created_at ?? ""}|${String(r.id).padStart(20, "0")}|${r.run_attempt ?? 1}`,
   checks: (r) => `${r.started_at ?? r.completed_at ?? ""}|${String(r.id).padStart(20, "0")}`,
-  statuses: (r) => `${r.created_at ?? ""}|${String(r.id).padStart(20, "0")}`
+  statuses: (r) => `${r.created_at ?? ""}|${String(r.id).padStart(20, "0")}`,
+  jobs: (r) => `${r.started_at ?? r.completed_at ?? ""}|${String(r.id).padStart(20, "0")}|${r.run_attempt ?? 1}`
 };
 var MONTH_OF = {
   runs: (r) => monthOf(r.created_at),
   checks: (r) => monthOf(r.started_at ?? r.completed_at ?? ""),
-  statuses: (r) => monthOf(r.created_at)
+  statuses: (r) => monthOf(r.created_at),
+  jobs: (r) => monthOf(r.started_at ?? r.completed_at ?? "")
 };
 function recordPath(kind, month) {
   return `${kind}/${month}.jsonl`;
 }
 function shaPath(month) {
   return `shas/${month}.txt`;
+}
+function jobsDonePath(month) {
+  return `jobs-done/${month}.txt`;
 }
 function parseJsonl(text, source) {
   if (!text) return [];
@@ -19787,7 +19803,7 @@ function emptyManifest(repo) {
     highestRunId: null,
     lastRun: null,
     months: [],
-    counts: { runs: 0, checks: 0, statuses: 0 },
+    counts: { runs: 0, checks: 0, statuses: 0, jobs: 0 },
     generator: "actions-attic"
   };
 }
@@ -19802,6 +19818,7 @@ var Archive = class _Archive {
   cache = /* @__PURE__ */ new Map();
   keyCache = /* @__PURE__ */ new Map();
   shaCache = /* @__PURE__ */ new Map();
+  jobsDoneCache = /* @__PURE__ */ new Map();
   static async open(backend, repo) {
     const raw = await backend.read("manifest.json");
     let manifest = emptyManifest(repo);
@@ -19818,7 +19835,12 @@ var Archive = class _Archive {
         );
       }
       manifest = { ...manifest, ...parsed, schemaVersion: SCHEMA_VERSION, repo: parsed.repo ?? repo };
-      manifest.counts = { ...emptyManifest(repo).counts, ...parsed.counts ?? {} };
+      manifest.counts = {
+        runs: parsed.counts?.runs ?? 0,
+        checks: parsed.counts?.checks ?? 0,
+        statuses: parsed.counts?.statuses ?? 0,
+        jobs: parsed.counts?.jobs ?? 0
+      };
       return new _Archive(backend, manifest);
     }
     const archive = new _Archive(backend, manifest);
@@ -19835,7 +19857,7 @@ var Archive = class _Archive {
   months() {
     const set = /* @__PURE__ */ new Set();
     for (const path of this.backend.paths()) {
-      const m = /^(?:runs|checks|statuses)\/(\d{4}-\d{2})\.jsonl$/.exec(path);
+      const m = /^(?:runs|checks|statuses|jobs)\/(\d{4}-\d{2})\.jsonl$/.exec(path);
       if (m) set.add(m[1]);
     }
     return [...set].sort();
@@ -19918,29 +19940,54 @@ var Archive = class _Archive {
     }
     return found.sort((a, b) => (a.run_attempt ?? 1) - (b.run_attempt ?? 1));
   }
-  /** SHAs whose checks and statuses have already been fetched for this month. */
-  async shasDone(month) {
-    const cached = this.shaCache.get(month);
+  /** Every archived job for a run id (optionally filtered by attempt), ordered by start time. */
+  async jobsForRun(id, attempt) {
+    const found = [];
+    for (const month of this.months()) {
+      for (const job of await this.read("jobs", month)) {
+        if (job.run_id !== id) continue;
+        if (attempt !== void 0 && (job.run_attempt ?? 1) !== attempt) continue;
+        found.push(job);
+      }
+    }
+    return found.sort((a, b) => SORT_KEYS.jobs(a) < SORT_KEYS.jobs(b) ? -1 : 1);
+  }
+  async readMarkers(cache, month, path) {
+    const cached = cache.get(month);
     if (cached) return cached;
-    const raw = await this.backend.read(shaPath(month));
+    const raw = await this.backend.read(path);
     const set = new Set((raw ?? "").split("\n").map((s) => s.trim()).filter(Boolean));
-    this.shaCache.set(month, set);
+    cache.set(month, set);
     return set;
   }
-  async markShasDone(month, shas) {
-    if (shas.length === 0) return;
-    const set = await this.shasDone(month);
+  async markMarkers(cache, month, path, values) {
+    if (values.length === 0) return;
+    const set = await this.readMarkers(cache, month, path);
     let changed = false;
-    for (const sha of shas) {
-      if (!set.has(sha)) {
-        set.add(sha);
+    for (const value of values) {
+      if (!set.has(value)) {
+        set.add(value);
         changed = true;
       }
     }
     if (!changed) return;
-    this.backend.write(shaPath(month), `${[...set].sort().join("\n")}
+    this.backend.write(path, `${[...set].sort().join("\n")}
 `);
     this.dirty = true;
+  }
+  /** SHAs whose checks and statuses have already been fetched for this month. */
+  async shasDone(month) {
+    return this.readMarkers(this.shaCache, month, shaPath(month));
+  }
+  async markShasDone(month, shas) {
+    return this.markMarkers(this.shaCache, month, shaPath(month), shas);
+  }
+  /** `run_id:run_attempt` keys whose jobs have already been fetched (or skipped on 404/410) for this month. */
+  async jobsDone(month) {
+    return this.readMarkers(this.jobsDoneCache, month, jobsDonePath(month));
+  }
+  async markJobsDone(month, keys) {
+    return this.markMarkers(this.jobsDoneCache, month, jobsDonePath(month), keys);
   }
   /** Frontier is derived: it is the oldest completed month, or null once done. */
   setBackfillProgress(oldestMonth, complete) {
@@ -19994,13 +20041,23 @@ var Archive = class _Archive {
    * total in the manifest instead and only calls this to repair or verify.
    */
   async recount() {
-    const counts = { runs: 0, checks: 0, statuses: 0 };
+    const counts = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
     for (const month of this.months()) {
-      for (const kind of ["runs", "checks", "statuses"]) {
+      for (const kind of ["runs", "checks", "statuses", "jobs"]) {
         counts[kind] += (await this.read(kind, month)).length;
       }
     }
     return counts;
+  }
+  /** Total steps across all archived jobs, reading cached month files when already loaded. */
+  async countSteps() {
+    let steps = 0;
+    for (const month of this.months()) {
+      for (const job of await this.read("jobs", month)) {
+        steps += job.steps.length;
+      }
+    }
+    return steps;
   }
 };
 
@@ -20185,7 +20242,7 @@ var joinPath = import_node_path.posix.join;
 // src/collect.ts
 var SEARCH_CAP = 1e3;
 function makeContext(init) {
-  return { ...init, statusesForbidden: false };
+  return { ...init, withJobs: init.withJobs ?? false, statusesForbidden: false, jobsMissingWarned: false };
 }
 function toRunRecord(raw) {
   return {
@@ -20231,6 +20288,33 @@ function toStatusRecord(raw, headSha) {
     target_url: raw.target_url ?? null,
     created_at: raw.created_at,
     updated_at: raw.updated_at ?? null
+  };
+}
+function toStepRecord(raw) {
+  return {
+    name: raw.name ?? null,
+    status: raw.status ?? null,
+    conclusion: raw.conclusion ?? null,
+    number: raw.number,
+    started_at: raw.started_at ?? null,
+    completed_at: raw.completed_at ?? null
+  };
+}
+function toJobRecord(raw, runId, attempt) {
+  return {
+    id: raw.id,
+    run_id: raw.run_id ?? runId,
+    run_attempt: raw.run_attempt ?? attempt ?? null,
+    node_id: raw.node_id ?? null,
+    name: raw.name ?? null,
+    status: raw.status ?? null,
+    conclusion: raw.conclusion ?? null,
+    started_at: raw.started_at ?? null,
+    completed_at: raw.completed_at ?? null,
+    runner_name: raw.runner_name ?? null,
+    runner_group_name: raw.runner_group_name ?? null,
+    labels: Array.isArray(raw.labels) ? raw.labels.map(String) : [],
+    steps: Array.isArray(raw.steps) ? raw.steps.map(toStepRecord) : []
   };
 }
 async function captureWindow(ctx, window, opts = {}) {
@@ -20398,6 +20482,49 @@ async function captureShas(ctx, shas) {
   }
   return { checks, statuses, done, complete: true };
 }
+function warnMissingJobs(ctx, missing) {
+  if (missing === 0 || ctx.jobsMissingWarned) return;
+  ctx.jobsMissingWarned = true;
+  ctx.warn(
+    `jobs for ${missing} run attempt${missing === 1 ? "" : "s"} returned 404/410 (already expired or deleted); skipping`
+  );
+}
+async function captureJobs(ctx, targets) {
+  const jobs = [];
+  const done = [];
+  let missing = 0;
+  for (const { runId, attempt } of targets) {
+    if (ctx.api.budgetExhausted()) {
+      warnMissingJobs(ctx, missing);
+      return { jobs, done, complete: false };
+    }
+    const key = runAttemptKey(runId, attempt);
+    const rawJobs = [];
+    try {
+      await ctx.api.list(
+        `/repos/${ctx.owner}/${ctx.repo}/actions/runs/${runId}/attempts/${attempt}/jobs`,
+        {},
+        { key: "jobs", sink: rawJobs }
+      );
+      for (const item of rawJobs) jobs.push(toJobRecord(item, runId, attempt));
+      done.push(key);
+    } catch (err) {
+      if (err instanceof BudgetExhausted) {
+        for (const item of rawJobs) jobs.push(toJobRecord(item, runId, attempt));
+        warnMissingJobs(ctx, missing);
+        return { jobs, done, complete: false };
+      }
+      if (err instanceof HttpError && (err.status === 404 || err.status === 410)) {
+        done.push(key);
+        missing++;
+        continue;
+      }
+      throw err;
+    }
+  }
+  warnMissingJobs(ctx, missing);
+  return { jobs, done, complete: true };
+}
 async function storeRuns(ctx, month, runs) {
   return ctx.api.withCheckpointBudget(async () => {
     const added = await ctx.archive.add("runs", runs, month);
@@ -20405,43 +20532,101 @@ async function storeRuns(ctx, month, runs) {
     return added;
   });
 }
-async function storeShas(ctx, month, added) {
-  if (ctx.skipChecks && ctx.skipStatuses) return { complete: true };
+async function syncMonthPending(ctx, month, readDone, collectPending, runBatch) {
   try {
-    const known = await ctx.archive.shasDone(month);
-    const pending = [];
-    const seen = /* @__PURE__ */ new Set();
-    for (const run2 of await ctx.archive.read("runs", month)) {
-      if (!run2.head_sha || known.has(run2.head_sha) || seen.has(run2.head_sha)) continue;
-      seen.add(run2.head_sha);
-      pending.push(run2.head_sha);
-    }
+    const known = await readDone();
+    const runs = await ctx.archive.read("runs", month);
+    const pending = collectPending(runs, known);
     if (pending.length === 0) return { complete: true };
-    ctx.log(`${month}: fetching checks/statuses for ${pending.length} new commit${pending.length === 1 ? "" : "s"}`);
-    const res = await captureShas(ctx, pending);
-    await ctx.api.withCheckpointBudget(async () => {
-      added.checks += await ctx.archive.add("checks", res.checks, month);
-      added.statuses += await ctx.archive.add("statuses", res.statuses, month);
-      await ctx.archive.markShasDone(month, res.done);
-    });
+    const res = await runBatch(pending);
+    await ctx.api.withCheckpointBudget(res.persist);
     return { complete: res.complete };
   } catch (err) {
     if (!(err instanceof BudgetExhausted)) throw err;
     return { complete: false };
   }
 }
+async function storeShas(ctx, month, added) {
+  if (ctx.skipChecks && ctx.skipStatuses) return { complete: true };
+  return syncMonthPending(
+    ctx,
+    month,
+    () => ctx.archive.shasDone(month),
+    (runs, known) => {
+      const pending = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const run2 of runs) {
+        if (!run2.head_sha || known.has(run2.head_sha) || seen.has(run2.head_sha)) continue;
+        seen.add(run2.head_sha);
+        pending.push(run2.head_sha);
+      }
+      return pending;
+    },
+    async (pending) => {
+      ctx.log(`${month}: fetching checks/statuses for ${pending.length} new commit${pending.length === 1 ? "" : "s"}`);
+      const res = await captureShas(ctx, pending);
+      return {
+        complete: res.complete,
+        persist: async () => {
+          added.checks += await ctx.archive.add("checks", res.checks, month);
+          added.statuses += await ctx.archive.add("statuses", res.statuses, month);
+          await ctx.archive.markShasDone(month, res.done);
+        }
+      };
+    }
+  );
+}
+async function storeJobs(ctx, month, added) {
+  if (!ctx.withJobs) return { complete: true };
+  return syncMonthPending(
+    ctx,
+    month,
+    () => ctx.archive.jobsDone(month),
+    (runs, known) => {
+      const pending = [];
+      const seen = /* @__PURE__ */ new Set();
+      for (const run2 of runs) {
+        const attempt = run2.run_attempt ?? 1;
+        const key = runAttemptKey(run2.id, attempt);
+        if (known.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        pending.push({ runId: run2.id, attempt });
+      }
+      return pending;
+    },
+    async (pending) => {
+      ctx.log(`${month}: fetching jobs for ${pending.length} run attempt${pending.length === 1 ? "" : "s"}`);
+      const res = await captureJobs(ctx, pending);
+      return {
+        complete: res.complete,
+        persist: async () => {
+          added.jobs += await ctx.archive.add("jobs", res.jobs, month);
+          await ctx.archive.markJobsDone(month, res.done);
+        }
+      };
+    }
+  );
+}
 async function storeMonth(ctx, month, runs) {
-  const added = { runs: 0, checks: 0, statuses: 0 };
+  const added = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
   try {
     added.runs = await storeRuns(ctx, month, runs);
-    return { added, complete: (await storeShas(ctx, month, added)).complete };
+    const shas = await storeShas(ctx, month, added);
+    if (!shas.complete) return { added, complete: false };
+    const jobs = await storeJobs(ctx, month, added);
+    return { added, complete: jobs.complete };
   } catch (err) {
     if (!(err instanceof BudgetExhausted)) throw err;
     return { added, complete: false };
   }
 }
 function addResults(a, b) {
-  return { runs: a.runs + b.runs, checks: a.checks + b.checks, statuses: a.statuses + b.statuses };
+  return {
+    runs: a.runs + b.runs,
+    checks: a.checks + b.checks,
+    statuses: a.statuses + b.statuses,
+    jobs: a.jobs + b.jobs
+  };
 }
 
 // src/preflight.ts
@@ -20558,14 +20743,21 @@ async function preflight(opts) {
       pendingShas.set(run2.head_sha, month);
     }
   };
+  let archivedRunsWithJobs = 0;
+  let archivedRunsMissingJobs = 0;
   const archiveMonths = archive.months().filter((m) => m <= cutoffMonth);
   for (const month of archiveMonths) {
     const ids = /* @__PURE__ */ new Set();
     const done = await archive.shasDone(month);
+    const jobsDone = opts.withJobs ? await archive.jobsDone(month) : null;
     for (const run2 of await archive.read("runs", month)) {
       if (run2.created_at >= cutoffIso) continue;
       ids.add(run2.id);
       queueSha(run2, month, done);
+      if (jobsDone) {
+        if (jobsDone.has(runAttemptKey(run2.id, run2.run_attempt ?? 1))) archivedRunsWithJobs++;
+        else archivedRunsMissingJobs++;
+      }
     }
     archivedRunIds.set(month, ids);
     archived.runs += ids.size;
@@ -20696,7 +20888,15 @@ async function preflight(opts) {
       statuses: archived.statuses + fresh.statuses
     },
     archived: { runs: archivedRuns, checks: archived.checks, statuses: archived.statuses },
-    unarchived
+    unarchived,
+    ...opts.withJobs ? {
+      jobs: {
+        archivedRunsWithJobs,
+        archivedRunsMissingJobs,
+        unarchivedRuns,
+        minJobRequests: archivedRunsMissingJobs + unarchivedRuns
+      }
+    } : {}
   };
 }
 var n = (value) => value.toLocaleString("en-US");
@@ -20725,9 +20925,21 @@ function formatPreflight(result, nextCommand) {
     `at risk: ${tally(result.atRisk)}`,
     `already archived: ${tally(result.archived)}`
   ];
+  if (result.jobs) {
+    const j = result.jobs;
+    lines.push(
+      `job requests estimate: at least ${plural(j.minJobRequests, "API request")} (${n(j.archivedRunsMissingJobs)} archived missing jobs, ${n(j.unarchivedRuns)} unarchived, ${n(j.archivedRunsWithJobs)} archived with jobs)`
+    );
+  }
   if (result.runComparison === "ids") lines.push(RUN_COMPARISON_NOTE);
   if (result.unarchived.total > 0) {
-    lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${nextCommand}`);
+    const hint = result.jobs && result.jobs.minJobRequests > 0 && !nextCommand.includes("with-jobs") ? `${nextCommand} --with-jobs` : nextCommand;
+    lines.push(`Unarchived and at risk: ${tally(result.unarchived)}. Run: ${hint}`);
+  } else if (result.jobs && result.jobs.archivedRunsMissingJobs > 0) {
+    const hint = nextCommand.includes("with-jobs") ? nextCommand : `${nextCommand} --with-jobs`;
+    lines.push(
+      `Runs, checks, and statuses are archived, but ${plural(result.jobs.archivedRunsMissingJobs, "archived run attempt")} still need jobs. Run: ${hint}`
+    );
   } else {
     const total = result.archived.runs + result.archived.checks + result.archived.statuses;
     lines.push(
@@ -21524,24 +21736,12 @@ async function backfill(ctx, opts) {
   const targets = monthsBack(currentMonth(now), opts.months);
   const oldestTarget = targets[targets.length - 1];
   const todo = remainingMonths(ctx.archive.manifest, opts.months, now);
-  let added = { runs: 0, checks: 0, statuses: 0 };
+  let added = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
   const monthsCompleted = [];
   const monthsTouched = [];
   const windows = [];
   let reached = ctx.archive.manifest.backfillOldestMonth;
   let stoppedBecause = null;
-  if (todo.length === 0) {
-    ctx.archive.setBackfillProgress(reached, true);
-    return {
-      added,
-      monthsCompleted,
-      monthsTouched,
-      windows,
-      frontier: null,
-      finished: true,
-      stoppedBecause: null
-    };
-  }
   for (const month of todo) {
     if (ctx.api.budgetExhausted()) {
       stoppedBecause = ctx.api.exhaustReason();
@@ -21550,7 +21750,7 @@ async function backfill(ctx, opts) {
     ctx.log(`backfilling ${month}`);
     monthsTouched.push(month);
     const progress = ctx.archive.partialWindows(month);
-    const monthly = { runs: 0, checks: 0, statuses: 0 };
+    const monthly = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
     const captured = await captureMonth(ctx, month, {
       progress,
       store: async (batch) => {
@@ -21558,9 +21758,10 @@ async function backfill(ctx, opts) {
       }
     });
     const stored = captured.complete ? await storeShas(ctx, month, monthly) : { complete: false };
+    const jobsStored = captured.complete && stored.complete ? await storeJobs(ctx, month, monthly) : { complete: false };
     windows.push(...captured.windows);
     added = addResults(added, monthly);
-    if (!captured.complete || !stored.complete) {
+    if (!captured.complete || !stored.complete || !jobsStored.complete) {
       ctx.archive.setPartialWindows(month, progress);
       stoppedBecause = ctx.api.exhaustReason() ?? "request budget exhausted mid-month";
       ctx.log(`stopping inside ${month}; the next run resumes at the windows still outstanding`);
@@ -21570,7 +21771,27 @@ async function backfill(ctx, opts) {
     monthsCompleted.push(month);
     reached = month;
   }
-  const finished = reached !== null && reached <= oldestTarget;
+  if (ctx.withJobs && !stoppedBecause) {
+    const todoSet = new Set(todo);
+    const archivedMonths = new Set(ctx.archive.months());
+    for (const month of targets) {
+      if (todoSet.has(month) || !archivedMonths.has(month)) continue;
+      if (ctx.api.budgetExhausted()) {
+        stoppedBecause = ctx.api.exhaustReason();
+        break;
+      }
+      const monthly = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
+      const jobsStored = await storeJobs(ctx, month, monthly);
+      added = addResults(added, monthly);
+      if (monthly.jobs > 0) monthsTouched.push(month);
+      if (!jobsStored.complete) {
+        stoppedBecause = ctx.api.exhaustReason() ?? "request budget exhausted mid-month";
+        ctx.log(`stopping inside ${month}; the next run resumes at the jobs still outstanding`);
+        break;
+      }
+    }
+  }
+  const finished = !stoppedBecause && reached !== null && reached <= oldestTarget;
   ctx.archive.setBackfillProgress(reached, finished);
   return {
     added,
@@ -21584,14 +21805,18 @@ async function backfill(ctx, opts) {
 }
 var n3 = (value) => value.toLocaleString("en-US");
 function backfillMessage(result) {
+  const jobsPart = result.added.jobs ? `, ${n3(result.added.jobs)} jobs` : "";
   if (result.monthsCompleted.length > 0) {
     const months = [...result.monthsCompleted].sort();
     const span = months.length === 1 ? months[0] : `${months[0]}..${months[months.length - 1]}`;
-    return `attic: backfill ${span} (${n3(result.added.runs)} runs)`;
+    return `attic: backfill ${span} (${n3(result.added.runs)} runs${jobsPart})`;
   }
-  if (result.added.runs > 0 || result.added.checks > 0) {
+  if (result.added.runs > 0 || result.added.checks > 0 || result.added.statuses > 0 || result.added.jobs > 0) {
+    const months = [...result.monthsTouched].sort();
+    const span = months.length > 1 ? `${months[0]}..${months[months.length - 1]}` : months[0] ?? "history";
+    if (result.finished) return `attic: backfill ${span} (${n3(result.added.runs)} runs${jobsPart})`;
     const month = result.monthsTouched[result.monthsTouched.length - 1] ?? "history";
-    return `attic: backfill ${month} in progress (${n3(result.added.runs)} runs)`;
+    return `attic: backfill ${month} in progress (${n3(result.added.runs)} runs${jobsPart})`;
   }
   return null;
 }
@@ -21641,13 +21866,13 @@ async function incremental(ctx, opts = {}) {
     if (list) list.push(run2);
     else byMonth.set(month, [run2]);
   }
-  let added = { runs: 0, checks: 0, statuses: 0 };
+  let added = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
   for (const [month, runs] of [...byMonth].sort((a, b) => a[0] < b[0] ? -1 : 1)) {
     const stored = await storeMonth(ctx, month, runs);
     added = addResults(added, stored.added);
     if (!stored.complete) {
       complete = false;
-      stoppedBecause ??= ctx.api.exhaustReason() ?? "request budget exhausted fetching checks";
+      stoppedBecause ??= ctx.api.exhaustReason() ?? "request budget exhausted fetching checks/jobs";
       break;
     }
   }
@@ -21658,6 +21883,7 @@ function incrementalMessage(result) {
   if (result.added.runs) parts.push(`+${result.added.runs.toLocaleString("en-US")} runs`);
   if (result.added.checks) parts.push(`+${result.added.checks.toLocaleString("en-US")} checks`);
   if (result.added.statuses) parts.push(`+${result.added.statuses.toLocaleString("en-US")} statuses`);
+  if (result.added.jobs) parts.push(`+${result.added.jobs.toLocaleString("en-US")} jobs`);
   return parts.length ? `attic: ${parts.join(", ")}` : null;
 }
 
@@ -21676,6 +21902,7 @@ async function runArchive(opts) {
     repo: opts.repo,
     skipChecks: opts.skipChecks ?? false,
     skipStatuses: opts.skipStatuses ?? false,
+    withJobs: opts.withJobs ?? false,
     log,
     warn
   });
@@ -21707,6 +21934,7 @@ async function runArchive(opts) {
   const runs = (back?.added.runs ?? 0) + (inc?.added.runs ?? 0);
   const checks = (back?.added.checks ?? 0) + (inc?.added.checks ?? 0);
   const statuses = (back?.added.statuses ?? 0) + (inc?.added.statuses ?? 0);
+  const jobs = (back?.added.jobs ?? 0) + (inc?.added.jobs ?? 0);
   const checkpoint = back?.stoppedBecause ?? inc?.stoppedBecause ?? interrupted;
   return {
     mode: opts.mode,
@@ -21718,6 +21946,7 @@ async function runArchive(opts) {
     runs,
     checks,
     statuses,
+    jobs,
     requests: opts.api.requests,
     checkpoint,
     archive
@@ -21785,6 +22014,7 @@ async function runMode(mode, reportOnly) {
   const maxPages = intInput("max-pages", 50, 1, 1e3);
   const skipChecks = boolInput("skip-checks");
   const skipStatuses = boolInput("skip-statuses");
+  const withJobs = boolInput("with-jobs");
   const serverUrl = process.env.GITHUB_SERVER_URL ?? "https://github.com";
   const api = new Api({
     token,
@@ -21823,12 +22053,14 @@ async function runMode(mode, reportOnly) {
     maxPages,
     skipChecks,
     skipStatuses,
+    withJobs,
     log: (m) => info(m),
     warn: (m) => warning(m)
   });
   setOutput("runs-added", summary2.runs);
   setOutput("checks-added", summary2.checks);
   setOutput("statuses-added", summary2.statuses);
+  setOutput("jobs-added", summary2.jobs);
   setOutput("committed", summary2.commit !== null);
   setOutput("commit-sha", summary2.commit?.sha ?? "");
   setOutput("backfill-frontier", summary2.frontier ?? "");
@@ -21865,7 +22097,8 @@ async function runMode(mode, reportOnly) {
     ],
     ["workflow runs", n4(summary2.runs), n4(totals.runs)],
     ["check runs", n4(summary2.checks), n4(totals.checks)],
-    ["commit statuses", n4(summary2.statuses), n4(totals.statuses)]
+    ["commit statuses", n4(summary2.statuses), n4(totals.statuses)],
+    ["workflow jobs", n4(summary2.jobs), n4(totals.jobs)]
   ]);
   para(report, `${state} ${n4(summary2.requests)} API request${summary2.requests === 1 ? "" : "s"} used.`);
   await report.write();
@@ -21874,6 +22107,7 @@ async function preflightRun(api, backend, owner, repo) {
   const retentionRaw = getInput("retention-days").trim();
   const retentionDays = retentionRaw === "" ? null : intInput("retention-days", 90, 1, 3650);
   const failOn = boolInput("fail-on-unarchived");
+  const withJobs = boolInput("with-jobs");
   const archive = await Archive.open(backend, `${owner}/${repo}`);
   const result = await runPreflight({
     api,
@@ -21882,6 +22116,7 @@ async function preflightRun(api, backend, owner, repo) {
     repo,
     retentionDays,
     verifyRuns: boolInput("verify-runs"),
+    withJobs,
     log: (m) => info(m),
     warn: (m) => warning(m)
   });
@@ -21889,7 +22124,7 @@ async function preflightRun(api, backend, owner, repo) {
   setOutput("retention-source", result.retentionSource);
   setOutput("unarchived-total", result.unarchived.total);
   setOutput("preflight-json", JSON.stringify(result));
-  const next = "this workflow with mode auto or backfill until it reports backfill complete";
+  const next = withJobs ? "this workflow with mode auto or backfill and with-jobs: true until it reports backfill complete" : "this workflow with mode auto or backfill until it reports backfill complete";
   info(formatPreflight(result, next));
   await writePreflightSummary(result, api.requests);
   if (failOn && result.unarchived.total > 0) {
@@ -22008,6 +22243,15 @@ async function writePreflightSummary(result, requests) {
     ["commit statuses", n4(result.atRisk.statuses), n4(result.archived.statuses), n4(result.unarchived.statuses)]
   ]);
   if (result.runComparison === "ids") para(summary2, RUN_COMPARISON_NOTE);
+  if (result.jobs) {
+    const j = result.jobs;
+    const min = `${n4(j.minJobRequests)} API request${j.minJobRequests === 1 ? "" : "s"}`;
+    const actionHint = result.unarchived.total === 0 && j.archivedRunsMissingJobs > 0 ? " Run this workflow with `with-jobs: true` to fetch the missing jobs." : "";
+    para(
+      summary2,
+      `**Job requests estimate:** at least ${min} (${n4(j.archivedRunsMissingJobs)} archived run attempt${j.archivedRunsMissingJobs === 1 ? "" : "s"} missing jobs, ${n4(j.unarchivedRuns)} unarchived run${j.unarchivedRuns === 1 ? "" : "s"}, ${n4(j.archivedRunsWithJobs)} archived run attempt${j.archivedRunsWithJobs === 1 ? "" : "s"} with jobs).${actionHint}`
+    );
+  }
   para(summary2, `${n4(requests)} API request${requests === 1 ? "" : "s"} used.`);
   await summary2.write();
 }

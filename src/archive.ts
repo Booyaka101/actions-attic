@@ -4,7 +4,9 @@
  *   runs/YYYY-MM.jsonl      one workflow run attempt per line
  *   checks/YYYY-MM.jsonl    one check run per line
  *   statuses/YYYY-MM.jsonl  one commit status per line
+ *   jobs/YYYY-MM.jsonl      one workflow job (with steps) per line
  *   shas/YYYY-MM.txt        head SHAs whose checks + statuses have been fetched
+ *   jobs-done/YYYY-MM.txt   run_id:run_attempt keys whose jobs have been fetched
  *   manifest.json           { schemaVersion, backfillFrontier, highestRunId, lastRun, ... }
  *
  * Everything is append-and-dedupe: re-running a night never duplicates a record
@@ -14,7 +16,7 @@
 import type { Backend, CommitResult } from './backend.js';
 import { type Month, monthOf } from './months.js';
 
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 export interface RunRecord {
   id: number;
@@ -61,6 +63,32 @@ export interface StatusRecord {
   updated_at: string | null;
 }
 
+export interface StepRecord {
+  name: string | null;
+  status: string | null;
+  conclusion: string | null;
+  number: number;
+  started_at: string | null;
+  completed_at: string | null;
+}
+
+/** Lean workflow job record (schema 3). Omits redundant run/head/url fields. */
+export interface JobRecord {
+  id: number;
+  run_id: number;
+  run_attempt: number | null;
+  node_id: string | null;
+  name: string | null;
+  status: string | null;
+  conclusion: string | null;
+  started_at: string | null;
+  completed_at: string | null;
+  runner_name: string | null;
+  runner_group_name: string | null;
+  labels: string[];
+  steps: StepRecord[];
+}
+
 export interface Manifest {
   schemaVersion: number;
   repo: string;
@@ -82,17 +110,22 @@ export interface Manifest {
   /** Timestamp of the last run that changed the archive. */
   lastRun: string | null;
   months: Month[];
-  counts: { runs: number; checks: number; statuses: number };
+  counts: { runs: number; checks: number; statuses: number; jobs: number };
   generator: string;
 }
 
-export type Kind = 'runs' | 'checks' | 'statuses';
+export type Kind = 'runs' | 'checks' | 'statuses' | 'jobs';
+
+export function runAttemptKey(runId: number, attempt = 1): string {
+  return `${runId}:${attempt}`;
+}
 
 const KEYS: Record<Kind, (r: any) => string> = {
   // A re-attempt reuses the run id, so the attempt number is part of the identity.
-  runs: (r: RunRecord) => `${r.id}:${r.run_attempt ?? 1}`,
+  runs: (r: RunRecord) => runAttemptKey(r.id, r.run_attempt ?? 1),
   checks: (r: CheckRecord) => String(r.id),
   statuses: (r: StatusRecord) => String(r.id),
+  jobs: (r: JobRecord) => String(r.id),
 };
 
 /**
@@ -106,18 +139,27 @@ const FILL: Partial<Record<Kind, (r: any) => void>> = {
     r.path ??= null;
     r.display_title ??= null;
   },
+  jobs: (r) => {
+    r.node_id ??= null;
+    r.runner_name ??= null;
+    r.runner_group_name ??= null;
+    r.labels ??= [];
+    r.steps ??= [];
+  },
 };
 
 const SORT_KEYS: Record<Kind, (r: any) => string> = {
   runs: (r: RunRecord) => `${r.created_at ?? ''}|${String(r.id).padStart(20, '0')}|${r.run_attempt ?? 1}`,
   checks: (r: CheckRecord) => `${r.started_at ?? r.completed_at ?? ''}|${String(r.id).padStart(20, '0')}`,
   statuses: (r: StatusRecord) => `${r.created_at ?? ''}|${String(r.id).padStart(20, '0')}`,
+  jobs: (r: JobRecord) => `${r.started_at ?? r.completed_at ?? ''}|${String(r.id).padStart(20, '0')}|${r.run_attempt ?? 1}`,
 };
 
 const MONTH_OF: Record<Kind, (r: any) => Month> = {
   runs: (r: RunRecord) => monthOf(r.created_at),
   checks: (r: CheckRecord) => monthOf(r.started_at ?? r.completed_at ?? ''),
   statuses: (r: StatusRecord) => monthOf(r.created_at),
+  jobs: (r: JobRecord) => monthOf(r.started_at ?? r.completed_at ?? ''),
 };
 
 export function recordPath(kind: Kind, month: Month): string {
@@ -126,6 +168,10 @@ export function recordPath(kind: Kind, month: Month): string {
 
 export function shaPath(month: Month): string {
   return `shas/${month}.txt`;
+}
+
+export function jobsDonePath(month: Month): string {
+  return `jobs-done/${month}.txt`;
 }
 
 export function parseJsonl<T>(text: string | null, source: string): T[] {
@@ -160,7 +206,7 @@ export function emptyManifest(repo: string): Manifest {
     highestRunId: null,
     lastRun: null,
     months: [],
-    counts: { runs: 0, checks: 0, statuses: 0 },
+    counts: { runs: 0, checks: 0, statuses: 0, jobs: 0 },
     generator: 'actions-attic',
   };
 }
@@ -171,6 +217,7 @@ export class Archive {
   private readonly cache = new Map<string, any[]>();
   private readonly keyCache = new Map<string, Set<string>>();
   private readonly shaCache = new Map<Month, Set<string>>();
+  private readonly jobsDoneCache = new Map<Month, Set<string>>();
 
   private constructor(
     private readonly backend: Backend,
@@ -195,7 +242,12 @@ export class Archive {
         );
       }
       manifest = { ...manifest, ...parsed, schemaVersion: SCHEMA_VERSION, repo: parsed.repo ?? repo };
-      manifest.counts = { ...emptyManifest(repo).counts, ...(parsed.counts ?? {}) };
+      manifest.counts = {
+        runs: parsed.counts?.runs ?? 0,
+        checks: parsed.counts?.checks ?? 0,
+        statuses: parsed.counts?.statuses ?? 0,
+        jobs: parsed.counts?.jobs ?? 0,
+      };
       return new Archive(backend, manifest);
     }
     // No manifest but record files present: someone deleted it, or this archive
@@ -217,7 +269,7 @@ export class Archive {
   months(): Month[] {
     const set = new Set<Month>();
     for (const path of this.backend.paths()) {
-      const m = /^(?:runs|checks|statuses)\/(\d{4}-\d{2})\.jsonl$/.exec(path);
+      const m = /^(?:runs|checks|statuses|jobs)\/(\d{4}-\d{2})\.jsonl$/.exec(path);
       if (m) set.add(m[1]);
     }
     return [...set].sort();
@@ -308,29 +360,64 @@ export class Archive {
     return found.sort((a, b) => (a.run_attempt ?? 1) - (b.run_attempt ?? 1));
   }
 
-  /** SHAs whose checks and statuses have already been fetched for this month. */
-  async shasDone(month: Month): Promise<Set<string>> {
-    const cached = this.shaCache.get(month);
+  /** Every archived job for a run id (optionally filtered by attempt), ordered by start time. */
+  async jobsForRun(id: number, attempt?: number): Promise<JobRecord[]> {
+    const found: JobRecord[] = [];
+    for (const month of this.months()) {
+      for (const job of await this.read<JobRecord>('jobs', month)) {
+        if (job.run_id !== id) continue;
+        if (attempt !== undefined && (job.run_attempt ?? 1) !== attempt) continue;
+        found.push(job);
+      }
+    }
+    return found.sort((a, b) => (SORT_KEYS.jobs(a) < SORT_KEYS.jobs(b) ? -1 : 1));
+  }
+
+  private async readMarkers(cache: Map<Month, Set<string>>, month: Month, path: string): Promise<Set<string>> {
+    const cached = cache.get(month);
     if (cached) return cached;
-    const raw = await this.backend.read(shaPath(month));
+    const raw = await this.backend.read(path);
     const set = new Set((raw ?? '').split('\n').map((s) => s.trim()).filter(Boolean));
-    this.shaCache.set(month, set);
+    cache.set(month, set);
     return set;
   }
 
-  async markShasDone(month: Month, shas: string[]): Promise<void> {
-    if (shas.length === 0) return;
-    const set = await this.shasDone(month);
+  private async markMarkers(
+    cache: Map<Month, Set<string>>,
+    month: Month,
+    path: string,
+    values: string[],
+  ): Promise<void> {
+    if (values.length === 0) return;
+    const set = await this.readMarkers(cache, month, path);
     let changed = false;
-    for (const sha of shas) {
-      if (!set.has(sha)) {
-        set.add(sha);
+    for (const value of values) {
+      if (!set.has(value)) {
+        set.add(value);
         changed = true;
       }
     }
     if (!changed) return;
-    this.backend.write(shaPath(month), `${[...set].sort().join('\n')}\n`);
+    this.backend.write(path, `${[...set].sort().join('\n')}\n`);
     this.dirty = true;
+  }
+
+  /** SHAs whose checks and statuses have already been fetched for this month. */
+  async shasDone(month: Month): Promise<Set<string>> {
+    return this.readMarkers(this.shaCache, month, shaPath(month));
+  }
+
+  async markShasDone(month: Month, shas: string[]): Promise<void> {
+    return this.markMarkers(this.shaCache, month, shaPath(month), shas);
+  }
+
+  /** `run_id:run_attempt` keys whose jobs have already been fetched (or skipped on 404/410) for this month. */
+  async jobsDone(month: Month): Promise<Set<string>> {
+    return this.readMarkers(this.jobsDoneCache, month, jobsDonePath(month));
+  }
+
+  async markJobsDone(month: Month, keys: string[]): Promise<void> {
+    return this.markMarkers(this.jobsDoneCache, month, jobsDonePath(month), keys);
   }
 
   /** Frontier is derived: it is the oldest completed month, or null once done. */
@@ -389,12 +476,23 @@ export class Archive {
    * total in the manifest instead and only calls this to repair or verify.
    */
   async recount(): Promise<Manifest['counts']> {
-    const counts = { runs: 0, checks: 0, statuses: 0 };
+    const counts = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
     for (const month of this.months()) {
-      for (const kind of ['runs', 'checks', 'statuses'] as const) {
+      for (const kind of ['runs', 'checks', 'statuses', 'jobs'] as const) {
         counts[kind] += (await this.read(kind, month)).length;
       }
     }
     return counts;
+  }
+
+  /** Total steps across all archived jobs, reading cached month files when already loaded. */
+  async countSteps(): Promise<number> {
+    let steps = 0;
+    for (const month of this.months()) {
+      for (const job of await this.read<JobRecord>('jobs', month)) {
+        steps += job.steps.length;
+      }
+    }
+    return steps;
   }
 }

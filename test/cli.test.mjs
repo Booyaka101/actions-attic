@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { makeFakeGitHub } from './helpers/fake-github.mjs';
 
 const run = promisify(execFile);
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -31,6 +33,9 @@ test('--help works and names the deadline', async () => {
   assert.match(res.stdout, /actions-attic \d+\.\d+\.\d+/);
   assert.match(res.stdout, /2026-10-01/);
   assert.match(res.stdout, /actions-attic sync cli\/cli/);
+  assert.match(res.stdout, /--failed/);
+  assert.match(res.stdout, /--by-step/);
+  assert.match(res.stdout, /--with-jobs/);
 });
 
 test('--version prints just the version', async () => {
@@ -207,4 +212,441 @@ test('show-run rejects a run id that is not a number', async () => {
   const none = await attic(['show-run', '--archive', FIXTURE]);
   assert.equal(none.code, 2);
   assert.match(none.stderr, /show-run needs a run id/);
+});
+
+test('show-run --jobs on a v1 archive reports no archived jobs cleanly', async () => {
+  const res = await attic(['show-run', '--jobs', '5000000453', '--archive', FIXTURE]);
+  assert.equal(res.code, 0);
+  assert.match(res.stdout, /no jobs archived for run 5000000453 attempt 2/);
+});
+
+test('show-run --failed without --jobs is a usage error', async () => {
+  const res = await attic(['show-run', '5000000453', '--failed', '--archive', FIXTURE]);
+  assert.equal(res.code, 2);
+  assert.match(res.stderr, /--failed requires --jobs/);
+});
+
+test('CLI sync --with-jobs, build, stats, show-run --jobs, and flake --by-job work end to end', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attic-cli-jobs-'));
+  const archiveDir = join(dir, 'attic');
+  const now = new Date();
+  const ym = now.toISOString().slice(0, 7);
+  const runs = Array.from({ length: 8 }, (_, i) => ({
+    id: 8800 + i,
+    name: 'ci',
+    status: 'completed',
+    conclusion: i === 0 ? 'failure' : 'success',
+    created_at: `${ym}-0${i + 1}T10:00:00Z`,
+    updated_at: `${ym}-0${i + 1}T10:02:00Z`,
+    run_started_at: `${ym}-0${i + 1}T10:00:00Z`,
+    head_sha: String(8800 + i).padStart(40, 'c'),
+    head_branch: 'main',
+    event: 'push',
+    actor: { login: 'octocat' },
+    triggering_actor: { login: 'octocat' },
+    run_number: i + 1,
+    run_attempt: 1,
+    workflow_id: 55,
+    path: '.github/workflows/ci.yml',
+    display_title: `ci #${i + 1}`,
+    html_url: `https://github.com/acme/widget/actions/runs/${8800 + i}`,
+  }));
+  const jobs = {};
+  for (let i = 0; i < 8; i++) {
+    const day = `${ym}-0${i + 1}`;
+    jobs[8800 + i] = [
+      {
+        id: 99000 + i * 2,
+        run_id: 8800 + i,
+        run_attempt: 1,
+        node_id: `CR_W${i}`,
+        name: 'test (windows-2025, 22)',
+        status: 'completed',
+        conclusion: i === 0 ? 'failure' : 'success',
+        started_at: `${day}T10:00:05Z`,
+        completed_at: `${day}T10:00:55Z`,
+        runner_name: 'GitHub Actions 12',
+        runner_group_name: 'GitHub Actions',
+        labels: ['windows-2025'],
+        steps: [
+          {
+            name: 'Set up job',
+            status: 'completed',
+            conclusion: 'success',
+            number: 1,
+            started_at: `${day}T10:00:05Z`,
+            completed_at: `${day}T10:00:07Z`,
+          },
+          {
+            name: 'npm test',
+            status: 'completed',
+            conclusion: i === 0 ? 'failure' : 'success',
+            number: 2,
+            started_at: `${day}T10:00:07Z`,
+            completed_at: `${day}T10:00:49Z`,
+          },
+        ],
+      },
+      {
+        id: 99001 + i * 2,
+        run_id: 8800 + i,
+        run_attempt: 1,
+        node_id: `CR_U${i}`,
+        name: 'test (ubuntu-24.04, 22)',
+        status: 'completed',
+        conclusion: 'success',
+        started_at: `${day}T10:00:05Z`,
+        completed_at: `${day}T10:00:25Z`,
+        runner_name: 'GitHub Actions 19',
+        runner_group_name: 'GitHub Actions',
+        labels: ['ubuntu-24.04'],
+        steps: [
+          {
+            name: 'npm test',
+            status: 'completed',
+            conclusion: 'success',
+            number: 1,
+            started_at: `${day}T10:00:06Z`,
+            completed_at: `${day}T10:00:24Z`,
+          },
+        ],
+      },
+    ];
+  }
+  const fake = makeFakeGitHub({ runs, jobs });
+  const server = createServer((req, res) => {
+    const url = `http://127.0.0.1:${server.address().port}${req.url}`;
+    Promise.resolve(fake.fetchImpl(url, { method: req.method }))
+      .then(async (out) => {
+        res.writeHead(out.status, { 'content-type': 'application/json' });
+        res.end(Buffer.from(await out.arrayBuffer()));
+      })
+      .catch((err) => {
+        res.writeHead(500);
+        res.end(String(err));
+      });
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const synced = await attic(
+      ['sync', 'acme/widget', '--with-jobs', '--months', '1', '--no-checks', '--no-statuses', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(synced.code, 0, synced.stderr);
+    assert.match(synced.stdout, /8 runs, 0 checks, 0 statuses, 16 jobs new/);
+
+    const built = await attic(['build', '--archive', archiveDir]);
+    assert.equal(built.code, 0, built.stderr);
+    assert.match(built.stdout, /16 jobs \(24 steps\)/);
+
+    const statsRes = await attic(['stats', '--archive', archiveDir]);
+    assert.equal(statsRes.code, 0);
+    assert.match(statsRes.stdout, /jobs\s+16/);
+    assert.match(statsRes.stdout, /steps\s+24/);
+
+    const flaked = await attic(['flake', '--by-job', 'ci', '--archive', archiveDir]);
+    assert.equal(flaked.code, 0, flaked.stderr);
+    assert.match(flaked.stdout, /test \(windows-2025, 22\).*12\.5%/);
+    assert.match(flaked.stdout, /test \(ubuntu-24\.04, 22\).*0\.0%/);
+
+    const stepFlaked = await attic(['flake', '--by-step', 'ci', '--archive', archiveDir]);
+    assert.equal(stepFlaked.code, 0, stepFlaked.stderr);
+    assert.match(stepFlaked.stdout, /ci: 3 steps, 24 decided step runs/);
+    assert.match(stepFlaked.stdout, /test \(windows-2025, 22\)\s+npm test\s+8\s+7\s+1\s+12\.5%\s+42s\s+42s/);
+    assert.match(stepFlaked.stdout, /test \(ubuntu-24\.04, 22\)\s+npm test\s+8\s+8\s+0\s+0\.0%\s+18s\s+18s/);
+
+    const stepFlakedJson = await attic(['flake', '--by-step', 'ci', '--json', '--archive', archiveDir]);
+    assert.equal(stepFlakedJson.code, 0, stepFlakedJson.stderr);
+    const parsedSteps = JSON.parse(stepFlakedJson.stdout);
+    assert.equal(parsedSteps.steps.length, 3);
+    assert.equal(parsedSteps.steps[0].step, 'npm test');
+    assert.equal(parsedSteps.steps[0].p50Seconds, 42);
+    assert.equal(parsedSteps.steps[0].p95Seconds, 42);
+
+    const bothFlakeFlags = await attic(['flake', '--by-job', '--by-step', 'ci', '--archive', archiveDir]);
+    assert.equal(bothFlakeFlags.code, 2);
+    assert.match(bothFlakeFlags.stderr, /--by-job and --by-step cannot be used together/);
+
+    const missingSteps = await attic(['flake', '--by-step', 'build-linux', '--archive', FIXTURE]);
+    assert.equal(missingSteps.code, 1);
+    assert.match(missingSteps.stdout, /build-linux: no archived steps in the selected window/);
+
+    const shown = await attic(['show-run', '8800', '--jobs', '--archive', archiveDir]);
+    assert.equal(shown.code, 0, shown.stderr);
+    assert.match(shown.stdout, /test \(windows-2025, 22\)\s+\[failure\]\s+50s\s+runner: GitHub Actions 12 \(windows-2025\)/);
+    assert.match(shown.stdout, /2\. \[failure\] npm test \(42s\)/);
+
+    const shownJson = await attic(['show-run', '8800', '--jobs', '--json', '--archive', archiveDir]);
+    assert.equal(shownJson.code, 0);
+    const parsedShow = JSON.parse(shownJson.stdout);
+    assert.equal(parsedShow.jobs.length, 2);
+    assert.equal(parsedShow.jobs[0].steps[1].name, 'npm test');
+
+    const failedOnly = await attic(['show-run', '8800', '--jobs', '--failed', '--archive', archiveDir]);
+    assert.equal(failedOnly.code, 0, failedOnly.stderr);
+    assert.match(failedOnly.stdout, /test \(windows-2025, 22\)\s+\[failure\]/);
+    assert.match(failedOnly.stdout, /2\. \[failure\] npm test \(42s\)/);
+    assert.doesNotMatch(failedOnly.stdout, /test \(ubuntu-24\.04, 22\)/);
+    assert.doesNotMatch(failedOnly.stdout, /Set up job/);
+
+    const failedOnlyJson = await attic(['show-run', '8800', '--jobs', '--failed', '--json', '--archive', archiveDir]);
+    assert.equal(failedOnlyJson.code, 0, failedOnlyJson.stderr);
+    const parsedFailed = JSON.parse(failedOnlyJson.stdout);
+    assert.equal(parsedFailed.jobs.length, 1);
+    assert.equal(parsedFailed.jobs[0].name, 'test (windows-2025, 22)');
+    assert.equal(parsedFailed.jobs[0].steps.length, 1);
+    assert.equal(parsedFailed.jobs[0].steps[0].name, 'npm test');
+
+    const allGreenFailed = await attic(['show-run', '8801', '--jobs', '--failed', '--archive', archiveDir]);
+    assert.equal(allGreenFailed.code, 0, allGreenFailed.stderr);
+    assert.match(allGreenFailed.stdout, /no failed jobs in run 8801 attempt 1/);
+
+    const allGreenFailedJson = await attic(['show-run', '8801', '--jobs', '--failed', '--json', '--archive', archiveDir]);
+    assert.equal(allGreenFailedJson.code, 0, allGreenFailedJson.stderr);
+    assert.equal(JSON.parse(allGreenFailedJson.stdout).jobs.length, 0);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('show-run --jobs --failed falls back to all steps when a failed job has no failing steps', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attic-cli-failed-fallback-'));
+  const archiveDir = join(dir, 'attic');
+  const day = new Date().toISOString().slice(0, 10);
+  const runs = [
+    {
+      id: 9201,
+      name: 'ci',
+      status: 'completed',
+      conclusion: 'failure',
+      created_at: `${day}T10:00:00Z`,
+      updated_at: `${day}T10:01:00Z`,
+      run_started_at: `${day}T10:00:00Z`,
+      head_sha: 'c'.repeat(40),
+      head_branch: 'main',
+      event: 'push',
+      actor: { login: 'octocat' },
+      triggering_actor: { login: 'octocat' },
+      run_number: 1,
+      run_attempt: 1,
+      workflow_id: 1,
+      path: '.github/workflows/ci.yml',
+      display_title: 'ci #1',
+      html_url: 'https://github.com/acme/widget/actions/runs/9201',
+    },
+  ];
+  const jobs = {
+    9201: [
+      {
+        id: 92010,
+        run_id: 9201,
+        run_attempt: 1,
+        node_id: 'CR_F1',
+        name: 'build',
+        status: 'completed',
+        conclusion: 'failure',
+        started_at: `${day}T10:00:05Z`,
+        completed_at: `${day}T10:00:25Z`,
+        runner_name: 'GitHub Actions 1',
+        runner_group_name: 'GitHub Actions',
+        labels: ['ubuntu-24.04'],
+        steps: [
+          {
+            name: 'Checkout',
+            status: 'completed',
+            conclusion: 'success',
+            number: 1,
+            started_at: `${day}T10:00:05Z`,
+            completed_at: `${day}T10:00:08Z`,
+          },
+          {
+            name: 'Post Checkout',
+            status: 'completed',
+            conclusion: 'skipped',
+            number: 2,
+            started_at: null,
+            completed_at: null,
+          },
+        ],
+      },
+      {
+        id: 92011,
+        run_id: 9201,
+        run_attempt: 1,
+        node_id: 'CR_P1',
+        name: 'lint',
+        status: 'completed',
+        conclusion: 'success',
+        started_at: `${day}T10:00:05Z`,
+        completed_at: `${day}T10:00:15Z`,
+        runner_name: 'GitHub Actions 2',
+        runner_group_name: 'GitHub Actions',
+        labels: ['ubuntu-24.04'],
+        steps: [
+          {
+            name: 'Lint',
+            status: 'completed',
+            conclusion: 'success',
+            number: 1,
+            started_at: `${day}T10:00:06Z`,
+            completed_at: `${day}T10:00:14Z`,
+          },
+        ],
+      },
+    ],
+  };
+  const fake = makeFakeGitHub({ runs, jobs });
+  const server = createServer((req, res) => {
+    const url = `http://127.0.0.1:${server.address().port}${req.url}`;
+    Promise.resolve(fake.fetchImpl(url, { method: req.method }))
+      .then(async (out) => {
+        res.writeHead(out.status, { 'content-type': 'application/json' });
+        res.end(Buffer.from(await out.arrayBuffer()));
+      })
+      .catch((err) => {
+        res.writeHead(500);
+        res.end(String(err));
+      });
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const synced = await attic(
+      ['sync', 'acme/widget', '--with-jobs', '--months', '1', '--no-checks', '--no-statuses', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(synced.code, 0, synced.stderr);
+
+    const res = await attic(['show-run', '9201', '--jobs', '--failed', '--json', '--archive', archiveDir]);
+    assert.equal(res.code, 0, res.stderr);
+    const parsed = JSON.parse(res.stdout);
+    assert.equal(parsed.jobs.length, 1);
+    assert.equal(parsed.jobs[0].name, 'build');
+    assert.deepEqual(
+      parsed.jobs[0].steps.map((s) => s.name),
+      ['Checkout', 'Post Checkout'],
+    );
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('preflight --with-jobs reports job request estimate and appends --with-jobs hint', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'attic-cli-preflight-'));
+  const archiveDir = join(dir, 'attic');
+  const runs = [
+    {
+      id: 9101,
+      name: 'ci',
+      status: 'completed',
+      conclusion: 'success',
+      created_at: '2025-01-10T10:00:00Z',
+      updated_at: '2025-01-10T10:01:00Z',
+      run_started_at: '2025-01-10T10:00:00Z',
+      head_sha: 'a'.repeat(40),
+      head_branch: 'main',
+      event: 'push',
+      actor: { login: 'octocat' },
+      triggering_actor: { login: 'octocat' },
+      run_number: 1,
+      run_attempt: 1,
+      workflow_id: 1,
+      path: '.github/workflows/ci.yml',
+      display_title: 'ci #1',
+      html_url: 'https://github.com/acme/widget/actions/runs/9101',
+    },
+    {
+      id: 9102,
+      name: 'ci',
+      status: 'completed',
+      conclusion: 'success',
+      created_at: '2025-01-11T10:00:00Z',
+      updated_at: '2025-01-11T10:01:00Z',
+      run_started_at: '2025-01-11T10:00:00Z',
+      head_sha: 'b'.repeat(40),
+      head_branch: 'main',
+      event: 'push',
+      actor: { login: 'octocat' },
+      triggering_actor: { login: 'octocat' },
+      run_number: 2,
+      run_attempt: 1,
+      workflow_id: 1,
+      path: '.github/workflows/ci.yml',
+      display_title: 'ci #2',
+      html_url: 'https://github.com/acme/widget/actions/runs/9102',
+    },
+  ];
+  let fetchImpl = makeFakeGitHub({ runs: [runs[0]] }).fetchImpl;
+  const server = createServer((req, res) => {
+    const u = new URL(`http://127.0.0.1:${server.address().port}${req.url}`);
+    if (u.pathname === '/repos/acme/widget') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ visibility: 'private', private: true, created_at: '2025-01-01T00:00:00Z' }));
+      return;
+    }
+    if (u.pathname === '/repos/acme/widget/actions/permissions/artifact-and-log-retention') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ days: 30, maximum_allowed_days: 400 }));
+      return;
+    }
+    Promise.resolve(fetchImpl(u.href, { method: req.method }))
+      .then(async (out) => {
+        res.writeHead(out.status, { 'content-type': 'application/json' });
+        res.end(Buffer.from(await out.arrayBuffer()));
+      })
+      .catch((err) => {
+        res.writeHead(500);
+        res.end(String(err));
+      });
+  });
+  await new Promise((done) => server.listen(0, '127.0.0.1', done));
+  const apiUrl = `http://127.0.0.1:${server.address().port}`;
+  try {
+    // Seed archive with run 9101 (no jobs).
+    const synced = await attic(
+      ['sync', 'acme/widget', '--months', '36', '--no-checks', '--no-statuses', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(synced.code, 0, synced.stderr);
+
+    // Add run 9102 on the remote so 1 run is archived-missing-jobs and 1 is unarchived.
+    fetchImpl = makeFakeGitHub({ runs }).fetchImpl;
+
+    const plain = await attic(
+      ['preflight', 'acme/widget', '--with-jobs', '--retention-days', '30', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(plain.code, 0, plain.stderr);
+    assert.match(plain.stdout, /job requests estimate: at least 2 API requests \(1 archived missing jobs, 1 unarchived, 0 archived with jobs\)/);
+    assert.match(plain.stdout, /Run: actions-attic backfill acme\/widget --archive .* --with-jobs/);
+
+    const asJson = await attic(
+      ['preflight', 'acme/widget', '--with-jobs', '--retention-days', '30', '--json', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(asJson.code, 0, asJson.stderr);
+    const parsed = JSON.parse(asJson.stdout);
+    assert.deepEqual(parsed.jobs, {
+      archivedRunsWithJobs: 0,
+      archivedRunsMissingJobs: 1,
+      unarchivedRuns: 1,
+      minJobRequests: 2,
+    });
+
+    const withoutJobs = await attic(
+      ['preflight', 'acme/widget', '--retention-days', '30', '--json', '--archive', archiveDir, '--api', apiUrl],
+      { token: 't' },
+    );
+    assert.equal(withoutJobs.code, 0, withoutJobs.stderr);
+    assert.equal('jobs' in JSON.parse(withoutJobs.stdout), false);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

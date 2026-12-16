@@ -37,9 +37,9 @@ function classify(line) {
   if (line.startsWith('$ ')) return 'cmd';
   if (/^attic: /.test(line)) return 'accent';
   if (/hits the \d+-result cap|ceiling reached|^checkpointed:|^warning:|frontier at/.test(line)) return 'warn';
-  if (/not in the attic|not in the archive|age[s]? out of the retention window/.test(line)) return 'warn';
+  if (/not in the attic|not in the archive|age[s]? out of the retention window|^Unarchived and at risk:|\[failure\]/.test(line)) return 'warn';
   if (/^backfill complete$|^wrote \d|^indexed |is in the attic\.$/.test(line)) return 'good';
-  if (/flake rate|^ {2}\w|^(version|\d[^ ]*) {2,}/.test(line)) return 'text';
+  if (/flake rate|decided (job|step) runs|^job requests estimate:|^ {2}\w|^ {2}\d+ jobs?:|^(version|\d[^ ]*) {2,}/.test(line)) return 'text';
   return 'dim';
 }
 
@@ -57,14 +57,14 @@ function page(title, body) {
   * { box-sizing: border-box; }
   html, body { margin: 0; background: transparent; }
   body { padding: 24px; font-family: 'JetBrains Mono','Cascadia Code','SF Mono',Consolas,monospace; }
-  .window { width: 1000px; border-radius: 10px; overflow: hidden; border: 1px solid ${THEME.border};
+  .window { width: 1180px; border-radius: 10px; overflow: hidden; border: 1px solid ${THEME.border};
             box-shadow: 0 12px 34px rgba(0,0,0,.45); background: ${THEME.bg}; }
   .bar { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: ${THEME.chrome};
          border-bottom: 1px solid ${THEME.border}; }
   .dot { width: 11px; height: 11px; border-radius: 50%; }
   .title { flex: 1; text-align: center; color: ${THEME.dim}; font-size: 12px; letter-spacing: .3px;
            margin-right: 46px; }
-  pre { margin: 0; padding: 20px 22px; font-size: 13.5px; line-height: 1.62; color: ${THEME.text};
+  pre { margin: 0; padding: 20px 22px; font-size: 13px; line-height: 1.62; color: ${THEME.text};
         white-space: pre-wrap; word-break: break-word; }
   .prompt { color: ${THEME.prompt}; font-weight: 700; }
   .cmd    { color: ${THEME.command}; font-weight: 600; }
@@ -106,7 +106,7 @@ async function shoot(html, out) {
   let id = 0;
   try {
     await rpc(ws, 'Emulation.setDeviceMetricsOverride',
-      { width: 1060, height: 400, deviceScaleFactor: 2, mobile: false }, ++id);
+      { width: 1240, height: 400, deviceScaleFactor: 2, mobile: false }, ++id);
     await rpc(ws, 'Emulation.setDefaultBackgroundColorOverride',
       { color: { r: 0, g: 0, b: 0, a: 0 } }, ++id);
     await rpc(ws, 'Page.navigate',
