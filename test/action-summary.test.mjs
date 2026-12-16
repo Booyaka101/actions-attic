@@ -75,9 +75,9 @@ async function serve(fetchImpl) {
  * fake is hard-wired to acme/widget, so the path is rewritten to let a test
  * host the archive under any name.
  */
-function makeGitHub({ runs = [], retentionDays = null } = {}) {
+function makeGitHub({ runs = [], jobs = {}, retentionDays = null } = {}) {
   const git = makeGitServer();
-  const gh = makeFakeGitHub({ runs });
+  const gh = makeFakeGitHub({ runs, jobs });
   const fetchImpl = async (url, init) => {
     const { pathname } = new URL(url);
     if (pathname.includes('/git/')) {
@@ -377,10 +377,7 @@ test('mode: provenance with ecosystem: pypi auto-resolves package from repositor
     assertRenderable(summary);
     assert.match(stdout, /::error::.*not archived/);
     assert.match(summary, /<h3>actions-attic provenance: py-pkg<\/h3>/);
-    assert.match(
-      summary,
-      /<td>1\.0\.0<\/td><td><a href="https:\/\/github\.com\/acme\/py-pkg\/actions\/runs\/555\/attempts\/1">acme\/py-pkg #555\/1<\/a><\/td>/,
-    );
+    assert.match(summary, /<td>1\.0\.0<\/td><td><a href="https:\/\/github\.com\/acme\/py-pkg\/actions\/runs\/555\/attempts\/1">acme\/py-pkg #555\/1<\/a><\/td>/);
     assert.match(summary, /<strong>YES<\/strong>/);
     assert.equal(outputs['unarchived-total'], '1');
     const parsed = JSON.parse(outputs['provenance-json']);
@@ -388,5 +385,87 @@ test('mode: provenance with ecosystem: pypi auto-resolves package from repositor
     assert.equal(parsed.package, 'py-pkg');
   } finally {
     await Promise.all([gh.close(), pypi.close()]);
+  }
+});
+
+test('with-jobs archives jobs onto the ref, sets jobs-added output, and renders workflow jobs row', async () => {
+  const month = monthsAgo(1);
+  const runs = makeRuns({ month, count: 2, startId: 710_000, days: 2 });
+  const jobs = {
+    [runs[0].id]: [
+      {
+        id: 810_001,
+        run_id: runs[0].id,
+        run_attempt: 1,
+        node_id: 'CR_1',
+        name: 'test',
+        status: 'completed',
+        conclusion: 'success',
+        started_at: `${month}-01T10:00:05Z`,
+        completed_at: `${month}-01T10:00:20Z`,
+        runner_name: 'GitHub Actions 1',
+        runner_group_name: 'GitHub Actions',
+        labels: ['ubuntu-latest'],
+        steps: [{ name: 'npm test', status: 'completed', conclusion: 'success', number: 1, started_at: `${month}-01T10:00:05Z`, completed_at: `${month}-01T10:00:19Z` }],
+      },
+    ],
+    [runs[1].id]: [
+      {
+        id: 810_002,
+        run_id: runs[1].id,
+        run_attempt: 1,
+        node_id: 'CR_2',
+        name: 'test',
+        status: 'completed',
+        conclusion: 'failure',
+        started_at: `${month}-02T10:01:05Z`,
+        completed_at: `${month}-02T10:01:25Z`,
+        runner_name: 'GitHub Actions 2',
+        runner_group_name: 'GitHub Actions',
+        labels: ['windows-latest'],
+        steps: [],
+      },
+    ],
+  };
+  const github = makeGitHub({ runs, jobs });
+  const gh = await serve(github.fetchImpl);
+  try {
+    const { code, stdout, summary, outputs } = await runAction(
+      { token: 't', mode: 'incremental', 'skip-checks': 'true', 'skip-statuses': 'true', 'with-jobs': 'true' },
+      { GITHUB_API_URL: gh.url },
+    );
+    assert.equal(code, 0, stdout);
+    assertRenderable(summary);
+    assert.equal(outputs['runs-added'], '2');
+    assert.equal(outputs['jobs-added'], '2');
+    assert.match(summary, /<td>workflow jobs<\/td><td>2<\/td><td>2<\/td>/);
+  } finally {
+    await gh.close();
+  }
+});
+
+test('mode: preflight with with-jobs estimates job requests and renders cleanly', async () => {
+  const runs = makeRuns({ month: monthsAgo(2), count: 5, startId: 520_000, days: 10 });
+  const gh = await serve(makeGitHub({ runs }).fetchImpl);
+  try {
+    const { code, stdout, summary, outputs } = await runAction(
+      { token: 't', mode: 'preflight', 'retention-days': '1', 'with-jobs': 'true' },
+      { GITHUB_API_URL: gh.url },
+    );
+
+    assert.equal(code, 0, stdout);
+    assertRenderable(summary);
+    assert.doesNotMatch(summary, /\u2014/);
+    assert.match(summary, /\*\*Job requests estimate:\*\* at least 5 API requests/);
+    assert.match(stdout, /job requests estimate: at least 5 API requests/);
+    const result = JSON.parse(outputs['preflight-json']);
+    assert.deepEqual(result.jobs, {
+      archivedRunsWithJobs: 0,
+      archivedRunsMissingJobs: 0,
+      unarchivedRuns: 5,
+      minJobRequests: 5,
+    });
+  } finally {
+    await gh.close();
   }
 });

@@ -5,7 +5,7 @@
  */
 
 import { Api, BudgetExhausted, HttpError } from './api.js';
-import type { Archive, CheckRecord, RunRecord, StatusRecord } from './archive.js';
+import { type Archive, type CheckRecord, type JobRecord, type RunRecord, type StatusRecord, type StepRecord, runAttemptKey } from './archive.js';
 import { type Month, type Window, formatWindow, monthWindow, splitWindow } from './months.js';
 
 /**
@@ -22,14 +22,19 @@ export interface Context {
   repo: string;
   skipChecks: boolean;
   skipStatuses: boolean;
+  withJobs: boolean;
   log: (msg: string) => void;
   warn: (msg: string) => void;
   /** Flipped when statuses 403 on a repo whose token lacks pull access. */
   statusesForbidden: boolean;
+  /** Flipped once a 404/410 warning is logged for expired/deleted run jobs. */
+  jobsMissingWarned: boolean;
 }
 
-export function makeContext(init: Omit<Context, 'statusesForbidden'>): Context {
-  return { ...init, statusesForbidden: false };
+export function makeContext(
+  init: Omit<Context, 'statusesForbidden' | 'jobsMissingWarned' | 'withJobs'> & { withJobs?: boolean },
+): Context {
+  return { ...init, withJobs: init.withJobs ?? false, statusesForbidden: false, jobsMissingWarned: false };
 }
 
 export function toRunRecord(raw: any): RunRecord {
@@ -78,6 +83,35 @@ export function toStatusRecord(raw: any, headSha: string): StatusRecord {
     target_url: raw.target_url ?? null,
     created_at: raw.created_at,
     updated_at: raw.updated_at ?? null,
+  };
+}
+
+export function toStepRecord(raw: any): StepRecord {
+  return {
+    name: raw.name ?? null,
+    status: raw.status ?? null,
+    conclusion: raw.conclusion ?? null,
+    number: raw.number,
+    started_at: raw.started_at ?? null,
+    completed_at: raw.completed_at ?? null,
+  };
+}
+
+export function toJobRecord(raw: any, runId?: number, attempt?: number): JobRecord {
+  return {
+    id: raw.id,
+    run_id: raw.run_id ?? runId,
+    run_attempt: raw.run_attempt ?? attempt ?? null,
+    node_id: raw.node_id ?? null,
+    name: raw.name ?? null,
+    status: raw.status ?? null,
+    conclusion: raw.conclusion ?? null,
+    started_at: raw.started_at ?? null,
+    completed_at: raw.completed_at ?? null,
+    runner_name: raw.runner_name ?? null,
+    runner_group_name: raw.runner_group_name ?? null,
+    labels: Array.isArray(raw.labels) ? raw.labels.map(String) : [],
+    steps: Array.isArray(raw.steps) ? raw.steps.map(toStepRecord) : [],
   };
 }
 
@@ -330,6 +364,66 @@ export interface StoreResult {
   runs: number;
   checks: number;
   statuses: number;
+  jobs: number;
+}
+
+export interface JobTarget {
+  runId: number;
+  attempt: number;
+}
+
+export interface JobResult {
+  jobs: JobRecord[];
+  done: string[];
+  complete: boolean;
+}
+
+function warnMissingJobs(ctx: Context, missing: number): void {
+  if (missing === 0 || ctx.jobsMissingWarned) return;
+  ctx.jobsMissingWarned = true;
+  ctx.warn(
+    `jobs for ${missing} run attempt${missing === 1 ? '' : 's'} returned 404/410 (already expired or deleted); skipping`,
+  );
+}
+
+/** Fetch workflow jobs and steps for run attempts not already indexed. */
+export async function captureJobs(ctx: Context, targets: JobTarget[]): Promise<JobResult> {
+  const jobs: JobRecord[] = [];
+  const done: string[] = [];
+  let missing = 0;
+
+  for (const { runId, attempt } of targets) {
+    if (ctx.api.budgetExhausted()) {
+      warnMissingJobs(ctx, missing);
+      return { jobs, done, complete: false };
+    }
+    const key = runAttemptKey(runId, attempt);
+    const rawJobs: any[] = [];
+    try {
+      await ctx.api.list<any>(
+        `/repos/${ctx.owner}/${ctx.repo}/actions/runs/${runId}/attempts/${attempt}/jobs`,
+        {},
+        { key: 'jobs', sink: rawJobs },
+      );
+      for (const item of rawJobs) jobs.push(toJobRecord(item, runId, attempt));
+      done.push(key);
+    } catch (err) {
+      if (err instanceof BudgetExhausted) {
+        // Keep whatever pages landed before the budget hit; leave `key` out of `done` so the next run finishes it.
+        for (const item of rawJobs) jobs.push(toJobRecord(item, runId, attempt));
+        warnMissingJobs(ctx, missing);
+        return { jobs, done, complete: false };
+      }
+      if (err instanceof HttpError && (err.status === 404 || err.status === 410)) {
+        done.push(key);
+        missing++;
+        continue;
+      }
+      throw err;
+    }
+  }
+  warnMissingJobs(ctx, missing);
+  return { jobs, done, complete: true };
 }
 
 /** Persist a batch of runs into a month. Safe to call repeatedly; dedupes. */
@@ -341,6 +435,29 @@ export async function storeRuns(ctx: Context, month: Month, runs: RunRecord[]): 
   });
 }
 
+async function syncMonthPending<T>(
+  ctx: Context,
+  month: Month,
+  readDone: () => Promise<Set<string>>,
+  collectPending: (runs: RunRecord[], known: Set<string>) => T[],
+  runBatch: (pending: T[]) => Promise<{ complete: boolean; persist: () => Promise<void> }>,
+): Promise<{ complete: boolean }> {
+  try {
+    const known = await readDone();
+    const runs = await ctx.archive.read<RunRecord>('runs', month);
+    const pending = collectPending(runs, known);
+    if (pending.length === 0) return { complete: true };
+    const res = await runBatch(pending);
+    await ctx.api.withCheckpointBudget(res.persist);
+    return { complete: res.complete };
+  } catch (err) {
+    // On the branch backend even reading the archive costs a request, so
+    // running out part-way through is a checkpoint, not a failure.
+    if (!(err instanceof BudgetExhausted)) throw err;
+    return { complete: false };
+  }
+}
+
 /**
  * Fetch and persist checks and statuses for a month's not-yet-indexed commits.
  * Running out of budget reports `complete: false` rather than throwing: on the
@@ -349,41 +466,81 @@ export async function storeRuns(ctx: Context, month: Month, runs: RunRecord[]): 
  */
 export async function storeShas(ctx: Context, month: Month, added: StoreResult): Promise<{ complete: boolean }> {
   if (ctx.skipChecks && ctx.skipStatuses) return { complete: true };
-  try {
-    const known = await ctx.archive.shasDone(month);
-    const pending: string[] = [];
-    const seen = new Set<string>();
-    for (const run of await ctx.archive.read<RunRecord>('runs', month)) {
-      if (!run.head_sha || known.has(run.head_sha) || seen.has(run.head_sha)) continue;
-      seen.add(run.head_sha);
-      pending.push(run.head_sha);
-    }
-    if (pending.length === 0) return { complete: true };
-
-    ctx.log(`${month}: fetching checks/statuses for ${pending.length} new commit${pending.length === 1 ? '' : 's'}`);
-    const res = await captureShas(ctx, pending);
-    await ctx.api.withCheckpointBudget(async () => {
-      added.checks += await ctx.archive.add('checks', res.checks, month);
-      added.statuses += await ctx.archive.add('statuses', res.statuses, month);
-      await ctx.archive.markShasDone(month, res.done);
-    });
-    return { complete: res.complete };
-  } catch (err) {
-    if (!(err instanceof BudgetExhausted)) throw err;
-    return { complete: false };
-  }
+  return syncMonthPending<string>(
+    ctx,
+    month,
+    () => ctx.archive.shasDone(month),
+    (runs, known) => {
+      const pending: string[] = [];
+      const seen = new Set<string>();
+      for (const run of runs) {
+        if (!run.head_sha || known.has(run.head_sha) || seen.has(run.head_sha)) continue;
+        seen.add(run.head_sha);
+        pending.push(run.head_sha);
+      }
+      return pending;
+    },
+    async (pending) => {
+      ctx.log(`${month}: fetching checks/statuses for ${pending.length} new commit${pending.length === 1 ? '' : 's'}`);
+      const res = await captureShas(ctx, pending);
+      return {
+        complete: res.complete,
+        persist: async () => {
+          added.checks += await ctx.archive.add('checks', res.checks, month);
+          added.statuses += await ctx.archive.add('statuses', res.statuses, month);
+          await ctx.archive.markShasDone(month, res.done);
+        },
+      };
+    },
+  );
 }
 
-/** Persist a month's runs plus the checks and statuses for its new commits. */
+/** Fetch and persist workflow jobs/steps for a month's not-yet-indexed run attempts. */
+export async function storeJobs(ctx: Context, month: Month, added: StoreResult): Promise<{ complete: boolean }> {
+  if (!ctx.withJobs) return { complete: true };
+  return syncMonthPending<JobTarget>(
+    ctx,
+    month,
+    () => ctx.archive.jobsDone(month),
+    (runs, known) => {
+      const pending: JobTarget[] = [];
+      const seen = new Set<string>();
+      for (const run of runs) {
+        const attempt = run.run_attempt ?? 1;
+        const key = runAttemptKey(run.id, attempt);
+        if (known.has(key) || seen.has(key)) continue;
+        seen.add(key);
+        pending.push({ runId: run.id, attempt });
+      }
+      return pending;
+    },
+    async (pending) => {
+      ctx.log(`${month}: fetching jobs for ${pending.length} run attempt${pending.length === 1 ? '' : 's'}`);
+      const res = await captureJobs(ctx, pending);
+      return {
+        complete: res.complete,
+        persist: async () => {
+          added.jobs += await ctx.archive.add('jobs', res.jobs, month);
+          await ctx.archive.markJobsDone(month, res.done);
+        },
+      };
+    },
+  );
+}
+
+/** Persist a month's runs plus the checks, statuses and (if enabled) jobs for its runs. */
 export async function storeMonth(
   ctx: Context,
   month: Month,
   runs: RunRecord[],
 ): Promise<{ added: StoreResult; complete: boolean }> {
-  const added: StoreResult = { runs: 0, checks: 0, statuses: 0 };
+  const added: StoreResult = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
   try {
     added.runs = await storeRuns(ctx, month, runs);
-    return { added, complete: (await storeShas(ctx, month, added)).complete };
+    const shas = await storeShas(ctx, month, added);
+    if (!shas.complete) return { added, complete: false };
+    const jobs = await storeJobs(ctx, month, added);
+    return { added, complete: jobs.complete };
   } catch (err) {
     // On the branch backend even reading the archive costs a request, so
     // running out part-way through is a checkpoint, not a failure. `added` is
@@ -394,5 +551,10 @@ export async function storeMonth(
 }
 
 export function addResults(a: StoreResult, b: StoreResult): StoreResult {
-  return { runs: a.runs + b.runs, checks: a.checks + b.checks, statuses: a.statuses + b.statuses };
+  return {
+    runs: a.runs + b.runs,
+    checks: a.checks + b.checks,
+    statuses: a.statuses + b.statuses,
+    jobs: a.jobs + b.jobs,
+  };
 }

@@ -2,16 +2,35 @@
 
 export { Api, BudgetExhausted, HttpError, NetworkError } from './api.js';
 export type { ApiOptions, ListOptions, ListResult, RetentionSettings } from './api.js';
-export { Archive, SCHEMA_VERSION, emptyManifest, parseJsonl, recordPath, shaPath } from './archive.js';
-export type { CheckRecord, Kind, Manifest, RunRecord, StatusRecord } from './archive.js';
+export { Archive, SCHEMA_VERSION, emptyManifest, jobsDonePath, parseJsonl, recordPath, runAttemptKey, shaPath } from './archive.js';
+export type { CheckRecord, JobRecord, Kind, Manifest, RunRecord, StatusRecord, StepRecord } from './archive.js';
 export { BranchBackend, FsBackend, RefBackend, gitBlobSha, normalizeRef } from './backend.js';
 export type { Backend, CommitResult } from './backend.js';
 export { backfill, backfillMessage, remainingMonths } from './backfill.js';
 export type { BackfillOptions, BackfillResult } from './backfill.js';
-export { SEARCH_CAP, captureWindow, makeContext, toCheckRecord, toRunRecord, toStatusRecord } from './collect.js';
-export type { Context } from './collect.js';
-export { computeFlake, formatFlake } from './flake.js';
-export type { FlakeOptions, FlakeReport, MonthlyFlake } from './flake.js';
+export {
+  SEARCH_CAP,
+  captureJobs,
+  captureWindow,
+  makeContext,
+  storeJobs,
+  toCheckRecord,
+  toJobRecord,
+  toRunRecord,
+  toStatusRecord,
+  toStepRecord,
+} from './collect.js';
+export type { Context, JobResult, JobTarget, StoreResult } from './collect.js';
+export { computeFlake, computeJobFlake, computeStepFlake, formatFlake, formatJobFlake, formatStepFlake } from './flake.js';
+export type {
+  FlakeOptions,
+  FlakeReport,
+  JobFlakeEntry,
+  JobFlakeReport,
+  MonthlyFlake,
+  StepFlakeEntry,
+  StepFlakeReport,
+} from './flake.js';
 export { archiveMonths, buildIndex, indexCounts } from './index.js';
 export type { IndexCounts, IndexResult } from './index.js';
 export { incremental, incrementalMessage } from './incremental.js';
@@ -31,6 +50,7 @@ export {
   runPreflight,
 } from './preflight.js';
 export type {
+  JobEstimate,
   PreflightOptions,
   PreflightResult,
   RetentionOptions,

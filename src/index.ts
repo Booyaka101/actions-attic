@@ -6,13 +6,15 @@
 import { readFileSync, readdirSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { CheckRecord, Kind, RunRecord, StatusRecord } from './archive.js';
+import type { CheckRecord, JobRecord, Kind, RunRecord, StatusRecord } from './archive.js';
 import { parseJsonl } from './archive.js';
 
 export interface IndexCounts {
   runs: number;
   checks: number;
   statuses: number;
+  jobs: number;
+  steps: number;
 }
 
 export interface IndexResult extends IndexCounts {
@@ -77,6 +79,36 @@ CREATE TABLE statuses (
 CREATE INDEX statuses_sha ON statuses (head_sha);
 CREATE INDEX statuses_context ON statuses (context);
 
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY,
+  run_id INTEGER NOT NULL,
+  run_attempt INTEGER NOT NULL,
+  month TEXT NOT NULL,
+  name TEXT,
+  status TEXT,
+  conclusion TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  runner_name TEXT,
+  labels_json TEXT
+);
+CREATE INDEX jobs_run_id ON jobs (run_id);
+CREATE INDEX jobs_name ON jobs (name);
+CREATE INDEX jobs_conclusion ON jobs (conclusion);
+
+CREATE TABLE steps (
+  job_id INTEGER NOT NULL,
+  number INTEGER NOT NULL,
+  name TEXT,
+  status TEXT,
+  conclusion TEXT,
+  started_at TEXT,
+  completed_at TEXT,
+  PRIMARY KEY (job_id, number)
+);
+CREATE INDEX steps_name ON steps (name);
+CREATE INDEX steps_conclusion ON steps (conclusion);
+
 CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
 `;
 
@@ -107,7 +139,7 @@ export function buildIndex(dir: string, dbPath: string): IndexResult {
   const db = new DatabaseSync(dbPath);
   try {
     db.exec(SCHEMA);
-    const counts: IndexCounts = { runs: 0, checks: 0, statuses: 0 };
+    const counts: IndexCounts = { runs: 0, checks: 0, statuses: 0, jobs: 0, steps: 0 };
 
     const insertRun = db.prepare(
       `INSERT OR REPLACE INTO runs (id, run_attempt, month, name, status, conclusion, created_at, updated_at,
@@ -122,6 +154,15 @@ export function buildIndex(dir: string, dbPath: string): IndexResult {
     const insertStatus = db.prepare(
       `INSERT OR REPLACE INTO statuses (id, month, head_sha, state, context, description, target_url, created_at, updated_at)
        VALUES (?,?,?,?,?,?,?,?,?)`,
+    );
+    const insertJob = db.prepare(
+      `INSERT OR REPLACE INTO jobs (id, run_id, run_attempt, month, name, status, conclusion, started_at,
+        completed_at, runner_name, labels_json)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+    );
+    const insertStep = db.prepare(
+      `INSERT OR REPLACE INTO steps (job_id, number, name, status, conclusion, started_at, completed_at)
+       VALUES (?,?,?,?,?,?,?)`,
     );
 
     db.exec('BEGIN');
@@ -149,13 +190,35 @@ export function buildIndex(dir: string, dbPath: string): IndexResult {
         counts.statuses++;
       }
     }
+    for (const month of archiveMonths(dir, 'jobs')) {
+      for (const j of readMonth<JobRecord>(dir, 'jobs', month)) {
+        insertJob.run(
+          j.id, j.run_id, j.run_attempt ?? 1, month, j.name ?? null, j.status ?? null,
+          j.conclusion ?? null, j.started_at ?? null, j.completed_at ?? null,
+          j.runner_name ?? null, JSON.stringify(j.labels ?? []),
+        );
+        counts.jobs++;
+        for (const step of j.steps ?? []) {
+          insertStep.run(
+            j.id, step.number, step.name ?? null, step.status ?? null,
+            step.conclusion ?? null, step.started_at ?? null, step.completed_at ?? null,
+          );
+          counts.steps++;
+        }
+      }
+    }
     const meta = db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?,?)');
     meta.run('source', dir);
     meta.run('builtAt', new Date().toISOString());
     db.exec('COMMIT');
 
     const months = [
-      ...new Set([...archiveMonths(dir, 'runs'), ...archiveMonths(dir, 'checks'), ...archiveMonths(dir, 'statuses')]),
+      ...new Set([
+        ...archiveMonths(dir, 'runs'),
+        ...archiveMonths(dir, 'checks'),
+        ...archiveMonths(dir, 'statuses'),
+        ...archiveMonths(dir, 'jobs'),
+      ]),
     ].sort();
     return { ...counts, dbPath, months };
   } finally {
@@ -168,7 +231,13 @@ export function indexCounts(dbPath: string): IndexCounts {
   const db = new DatabaseSync(dbPath, { readOnly: true });
   try {
     const one = (table: string) => (db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
-    return { runs: one('runs'), checks: one('checks'), statuses: one('statuses') };
+    return {
+      runs: one('runs'),
+      checks: one('checks'),
+      statuses: one('statuses'),
+      jobs: one('jobs'),
+      steps: one('steps'),
+    };
   } finally {
     db.close();
   }

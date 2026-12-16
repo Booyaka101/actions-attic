@@ -1,5 +1,40 @@
 # Changelog
 
+## 1.7.0 - 2026-12-16
+
+### Added
+
+- Workflow jobs and step timings archiving via `--with-jobs` on `sync`, `backfill`, and
+  `incremental`, plus Action `with-jobs` input and `jobs-added` output. Defaults to off so
+  existing request budgets stay unchanged (`1+` API call per run attempt via
+  `GET /repos/{owner}/{repo}/actions/runs/{run_id}/attempts/{attempt_number}/jobs`).
+- Lean `jobs/YYYY-MM.jsonl` records (`JobRecord` and `StepRecord`: `id`, `run_id`,
+  `run_attempt`, `node_id`, `name`, `status`, `conclusion`, `started_at`, `completed_at`,
+  `runner_name`, `runner_group_name`, `labels`, `steps`) and `jobs-done/YYYY-MM.txt`
+  checkpoints keyed by `run_id:run_attempt`. Interrupted backfills commit partial jobs and
+  `jobsDone` state before resuming, and HTTP `404`/`410` responses on expired runs are marked
+  checked with a single warning instead of failing.
+- SQLite `jobs` and `steps` tables in `build` (`attic.db`), indexed on `run_id`, `name`,
+  and `conclusion`, while gracefully leaving empty tables when `jobs/` is absent in older
+  archives.
+- `show-run <id> --jobs` to display each job, runner, duration, and step timing/status
+  (or embed `jobs` under `--json`), with `--failed` to filter down to failed jobs and
+  failing steps (falling back to all steps if a failed job has no failing steps).
+- `flake <workflow> --by-job` for per-job flake breakdowns that split same-name matrix legs
+  by runner labels when needed, and `flake <workflow> --by-step` for per-step failure rates
+  with nearest-rank `p50` and `p95` step durations (`computeStepFlake`, `formatStepFlake`,
+  `StepFlakeEntry`, `StepFlakeReport`).
+- `preflight --with-jobs` (and Action `with-jobs: true` under `mode: preflight`) to count
+  archived at-risk attempts present in vs missing from `jobs-done/` and estimate minimum job
+  API requests (`JobEstimate`, omitted when off so existing JSON and request counts stay
+  identical).
+- Job and step counts in `stats` and `build`, plus `workflow jobs` in the Action job summary.
+
+### Changed
+
+- `schemaVersion` is 3. Archives written at schema v1 or v2 open cleanly with
+  `counts.jobs` defaulting to `0` and no rewalk required.
+
 ## 1.6.0 - 2026-12-09
 
 ### Added

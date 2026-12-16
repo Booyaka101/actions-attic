@@ -24,6 +24,7 @@ export interface RunOptions {
   maxPages?: number;
   skipChecks?: boolean;
   skipStatuses?: boolean;
+  withJobs?: boolean;
   now?: Date;
   log?: (msg: string) => void;
   warn?: (msg: string) => void;
@@ -39,6 +40,7 @@ export interface RunSummary {
   runs: number;
   checks: number;
   statuses: number;
+  jobs: number;
   requests: number;
   /** Set when work stopped early for budget; the next run resumes from here. */
   checkpoint: string | null;
@@ -56,6 +58,7 @@ export async function runArchive(opts: RunOptions): Promise<RunSummary> {
     repo: opts.repo,
     skipChecks: opts.skipChecks ?? false,
     skipStatuses: opts.skipStatuses ?? false,
+    withJobs: opts.withJobs ?? false,
     log,
     warn,
   });
@@ -100,6 +103,7 @@ export async function runArchive(opts: RunOptions): Promise<RunSummary> {
   const runs = (back?.added.runs ?? 0) + (inc?.added.runs ?? 0);
   const checks = (back?.added.checks ?? 0) + (inc?.added.checks ?? 0);
   const statuses = (back?.added.statuses ?? 0) + (inc?.added.statuses ?? 0);
+  const jobs = (back?.added.jobs ?? 0) + (inc?.added.jobs ?? 0);
   const checkpoint = back?.stoppedBecause ?? inc?.stoppedBecause ?? interrupted;
 
   return {
@@ -112,6 +116,7 @@ export async function runArchive(opts: RunOptions): Promise<RunSummary> {
     runs,
     checks,
     statuses,
+    jobs,
     requests: opts.api.requests,
     checkpoint,
     archive,

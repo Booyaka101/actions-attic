@@ -68,13 +68,13 @@ export async function incremental(ctx: Context, opts: IncrementalOptions = {}): 
     else byMonth.set(month, [run]);
   }
 
-  let added: StoreResult = { runs: 0, checks: 0, statuses: 0 };
+  let added: StoreResult = { runs: 0, checks: 0, statuses: 0, jobs: 0 };
   for (const [month, runs] of [...byMonth].sort((a, b) => (a[0] < b[0] ? -1 : 1))) {
     const stored = await storeMonth(ctx, month, runs);
     added = addResults(added, stored.added);
     if (!stored.complete) {
       complete = false;
-      stoppedBecause ??= ctx.api.exhaustReason() ?? 'request budget exhausted fetching checks';
+      stoppedBecause ??= ctx.api.exhaustReason() ?? 'request budget exhausted fetching checks/jobs';
       break;
     }
   }
@@ -87,5 +87,6 @@ export function incrementalMessage(result: IncrementalResult): string | null {
   if (result.added.runs) parts.push(`+${result.added.runs.toLocaleString('en-US')} runs`);
   if (result.added.checks) parts.push(`+${result.added.checks.toLocaleString('en-US')} checks`);
   if (result.added.statuses) parts.push(`+${result.added.statuses.toLocaleString('en-US')} statuses`);
+  if (result.added.jobs) parts.push(`+${result.added.jobs.toLocaleString('en-US')} jobs`);
   return parts.length ? `attic: ${parts.join(', ')}` : null;
 }

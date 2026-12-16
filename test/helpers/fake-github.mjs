@@ -18,6 +18,8 @@ export function makeFakeGitHub(opts = {}) {
   const runs = [...(opts.runs ?? [])].sort((a, b) => (a.created_at < b.created_at ? 1 : -1));
   const checks = opts.checks ?? {};
   const statuses = opts.statuses ?? {};
+  const jobs = opts.jobs ?? {};
+  const jobsStatus = opts.jobsStatus ?? {};
   const state = { requests: 0, paths: [], rateRemaining: opts.rateStart ?? 5000 };
 
   async function fetchImpl(rawUrl) {
@@ -81,6 +83,20 @@ export function makeFakeGitHub(opts = {}) {
       }
       const list = statuses[status[1]] ?? [];
       return json(list.slice((page - 1) * perPage, page * perPage), headers);
+    }
+
+    const jobMatch = /\/actions\/runs\/(\d+)\/attempts\/(\d+)\/jobs$/.exec(url.pathname);
+    if (jobMatch) {
+      const key = `${jobMatch[1]}:${jobMatch[2]}`;
+      const forcedStatus = jobsStatus[key] ?? (jobMatch[2] === '1' ? jobsStatus[jobMatch[1]] : undefined);
+      if (forcedStatus) {
+        return new Response(JSON.stringify({ message: forcedStatus === 410 ? 'Gone' : 'Not Found' }), {
+          status: forcedStatus,
+          headers,
+        });
+      }
+      const list = jobs[key] ?? (jobMatch[2] === '1' ? (jobs[jobMatch[1]] ?? []) : []);
+      return json({ total_count: list.length, jobs: list.slice((page - 1) * perPage, page * perPage) }, headers);
     }
 
     return new Response(JSON.stringify({ message: 'Not Found' }), { status: 404, headers });

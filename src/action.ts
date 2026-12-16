@@ -105,6 +105,7 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   const maxPages = intInput('max-pages', 50, 1, 1000);
   const skipChecks = boolInput('skip-checks');
   const skipStatuses = boolInput('skip-statuses');
+  const withJobs = boolInput('with-jobs');
 
   const serverUrl = process.env.GITHUB_SERVER_URL ?? 'https://github.com';
   const api = new Api({
@@ -149,6 +150,7 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
     maxPages,
     skipChecks,
     skipStatuses,
+    withJobs,
     log: (m) => core.info(m),
     warn: (m) => core.warning(m),
   });
@@ -156,6 +158,7 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   core.setOutput('runs-added', summary.runs);
   core.setOutput('checks-added', summary.checks);
   core.setOutput('statuses-added', summary.statuses);
+  core.setOutput('jobs-added', summary.jobs);
   core.setOutput('committed', summary.commit !== null);
   core.setOutput('commit-sha', summary.commit?.sha ?? '');
   core.setOutput('backfill-frontier', summary.frontier ?? '');
@@ -204,6 +207,7 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
     ['workflow runs', n(summary.runs), n(totals.runs)],
     ['check runs', n(summary.checks), n(totals.checks)],
     ['commit statuses', n(summary.statuses), n(totals.statuses)],
+    ['workflow jobs', n(summary.jobs), n(totals.jobs)],
   ]);
   para(report, `${state} ${n(summary.requests)} API request${summary.requests === 1 ? '' : 's'} used.`);
   await report.write();
@@ -214,6 +218,7 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
   const retentionRaw = core.getInput('retention-days').trim();
   const retentionDays = retentionRaw === '' ? null : intInput('retention-days', 90, 1, 3650);
   const failOn = boolInput('fail-on-unarchived');
+  const withJobs = boolInput('with-jobs');
 
   const archive = await Archive.open(backend, `${owner}/${repo}`);
   const result = await runPreflight({
@@ -223,6 +228,7 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
     repo,
     retentionDays,
     verifyRuns: boolInput('verify-runs'),
+    withJobs,
     log: (m) => core.info(m),
     warn: (m) => core.warning(m),
   });
@@ -232,7 +238,9 @@ async function preflightRun(api: Api, backend: RefBackend, owner: string, repo: 
   core.setOutput('unarchived-total', result.unarchived.total);
   core.setOutput('preflight-json', JSON.stringify(result));
 
-  const next = 'this workflow with mode auto or backfill until it reports backfill complete';
+  const next = withJobs
+    ? 'this workflow with mode auto or backfill and with-jobs: true until it reports backfill complete'
+    : 'this workflow with mode auto or backfill until it reports backfill complete';
   core.info(formatPreflight(result, next));
   await writePreflightSummary(result, api.requests);
 
@@ -379,6 +387,21 @@ async function writePreflightSummary(result: PreflightResult, requests: number):
     ['commit statuses', n(result.atRisk.statuses), n(result.archived.statuses), n(result.unarchived.statuses)],
   ]);
   if (result.runComparison === 'ids') para(summary, RUN_COMPARISON_NOTE);
+  if (result.jobs) {
+    const j = result.jobs;
+    const min = `${n(j.minJobRequests)} API request${j.minJobRequests === 1 ? '' : 's'}`;
+    const actionHint =
+      result.unarchived.total === 0 && j.archivedRunsMissingJobs > 0
+        ? ' Run this workflow with `with-jobs: true` to fetch the missing jobs.'
+        : '';
+    para(
+      summary,
+      `**Job requests estimate:** at least ${min} ` +
+        `(${n(j.archivedRunsMissingJobs)} archived run attempt${j.archivedRunsMissingJobs === 1 ? '' : 's'} missing jobs, ` +
+        `${n(j.unarchivedRuns)} unarchived run${j.unarchivedRuns === 1 ? '' : 's'}, ` +
+        `${n(j.archivedRunsWithJobs)} archived run attempt${j.archivedRunsWithJobs === 1 ? '' : 's'} with jobs).${actionHint}`,
+    );
+  }
   para(summary, `${n(requests)} API request${requests === 1 ? '' : 's'} used.`);
   await summary.write();
 }
