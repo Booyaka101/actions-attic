@@ -78,6 +78,14 @@ inputs:
     description: 'Archive workflow jobs and steps (adds 1+ API call per run attempt). With mode: preflight, estimates job requests needed.'
     required: false
     default: 'false'
+  attestation-key:
+    description: 'Optional PEM-encoded Ed25519 private key to anchor each archive commit with an offline-verifiable DSSE envelope.'
+    required: false
+    default: ''
+  attestation-key-id:
+    description: 'Optional key identifier recorded in DSSE signatures (defaults to sha256 fingerprint of the Ed25519 public key).'
+    required: false
+    default: ''
 
 outputs:
   runs-added:
@@ -92,6 +100,8 @@ outputs:
     description: 'true when a commit was made.'
   commit-sha:
     description: 'SHA of the archive commit, empty when nothing changed.'
+  attestation-digest:
+    description: 'SHA-256 snapshot digest anchored in the DSSE attestation envelope when attestation-key is set, otherwise empty.'
   backfill-frontier:
     description: 'First day of the oldest month archived so far, empty once the backfill is complete.'
   backfill-complete:

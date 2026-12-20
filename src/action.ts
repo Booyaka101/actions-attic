@@ -106,6 +106,9 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   const skipChecks = boolInput('skip-checks');
   const skipStatuses = boolInput('skip-statuses');
   const withJobs = boolInput('with-jobs');
+  const attestationKey = core.getInput('attestation-key').trim();
+  const attestationKeyId = core.getInput('attestation-key-id').trim() || undefined;
+  if (attestationKey) core.setSecret(attestationKey);
 
   const serverUrl = process.env.GITHUB_SERVER_URL ?? 'https://github.com';
   const api = new Api({
@@ -124,6 +127,9 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   const backend = await RefBackend.open(api, hostOwner, hostRepo, ref, {
     committer: { name: 'actions-attic', email: 'actions-attic@users.noreply.github.com' },
     warn: (m) => core.warning(m),
+    ...(attestationKey
+      ? { attestation: { privateKey: attestationKey, ...(attestationKeyId ? { keyId: attestationKeyId } : {}) } }
+      : {}),
   });
   if (backend.isNew) {
     core.info(
@@ -161,6 +167,7 @@ async function runMode(mode: string, reportOnly: boolean): Promise<void> {
   core.setOutput('jobs-added', summary.jobs);
   core.setOutput('committed', summary.commit !== null);
   core.setOutput('commit-sha', summary.commit?.sha ?? '');
+  core.setOutput('attestation-digest', summary.commit?.attestation?.snapshotDigest ?? '');
   core.setOutput('backfill-frontier', summary.frontier ?? '');
   core.setOutput('backfill-complete', summary.archive.manifest.backfillComplete);
   core.setOutput('requests-used', summary.requests);

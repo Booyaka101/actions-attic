@@ -19303,6 +19303,9 @@ var ExitCode;
   ExitCode2[ExitCode2["Success"] = 0] = "Success";
   ExitCode2[ExitCode2["Failure"] = 1] = "Failure";
 })(ExitCode || (ExitCode = {}));
+function setSecret(secret) {
+  issueCommand("add-mask", {}, secret);
+}
 function getInput(name, options) {
   const val = process.env[`INPUT_${name.replace(/ /g, "_").toUpperCase()}`] || "";
   if (options && options.required && !val) {
@@ -20062,11 +20065,122 @@ var Archive = class _Archive {
 };
 
 // src/backend.ts
-var import_node_crypto = require("node:crypto");
+var import_node_crypto2 = require("node:crypto");
 var import_node_path = require("node:path");
+
+// src/attestation.ts
+var import_node_crypto = require("node:crypto");
+var DSSE_IN_TOTO_PAYLOAD_TYPE = "application/vnd.in-toto+json";
+var IN_TOTO_STATEMENT_TYPE = "https://in-toto.io/Statement/v1";
+var ATTIC_SNAPSHOT_PREDICATE = "https://actions-attic.dev/attestations/snapshot/v1";
+var DEFAULT_ATTESTATION_PATH = "attestations/latest.dsse.json";
+var DEFAULT_ATTESTATION_LOG_PATH = "attestations/anchors.jsonl";
+function isKeyObject(input2) {
+  return typeof input2 !== "string" && !Buffer.isBuffer(input2);
+}
+function asEd25519PrivateKey(input2) {
+  const key = isKeyObject(input2) ? input2 : (0, import_node_crypto.createPrivateKey)(input2);
+  if (key.type !== "private") {
+    throw new Error(`expected an Ed25519 private key, got ${key.type} key`);
+  }
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new Error(`expected an Ed25519 private key, got ${key.asymmetricKeyType ?? "unknown"}`);
+  }
+  return key;
+}
+function asEd25519PublicKey(input2) {
+  const key = isKeyObject(input2) ? input2.type === "private" ? (0, import_node_crypto.createPublicKey)(input2) : input2 : (0, import_node_crypto.createPublicKey)(input2);
+  if (key.type !== "public") {
+    throw new Error(`expected an Ed25519 public key, got ${key.type} key`);
+  }
+  if (key.asymmetricKeyType !== "ed25519") {
+    throw new Error(`expected an Ed25519 public key, got ${key.asymmetricKeyType ?? "unknown"}`);
+  }
+  return key;
+}
+function ed25519KeyId(key) {
+  const pub = asEd25519PublicKey(key);
+  const der = pub.export({ type: "spki", format: "der" });
+  const digest = (0, import_node_crypto.createHash)("sha256").update(der).digest("hex");
+  return `sha256:${digest}`;
+}
+function dssePae(payloadType, payload) {
+  const typeBytes = Buffer.from(payloadType, "utf8");
+  return Buffer.concat([
+    Buffer.from(`DSSEv1 ${typeBytes.length} `, "utf8"),
+    typeBytes,
+    Buffer.from(` ${payload.length} `, "utf8"),
+    payload
+  ]);
+}
+function isExcludedPath(path, exclusions) {
+  for (const rule of exclusions) {
+    if (rule.endsWith("/")) {
+      if (path.startsWith(rule)) return true;
+    } else if (path === rule) {
+      return true;
+    }
+  }
+  return false;
+}
+function computeSnapshotDigest(entries, excludePaths = ["attestations/"]) {
+  const normalized = [];
+  for (const [path, sha] of entries) {
+    if (isExcludedPath(path, excludePaths)) continue;
+    normalized.push([path, sha]);
+  }
+  normalized.sort((a, b) => a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0);
+  const hash = (0, import_node_crypto.createHash)("sha256");
+  for (const [path, sha] of normalized) {
+    hash.update(path, "utf8");
+    hash.update("\0");
+    hash.update(sha, "utf8");
+    hash.update("\n");
+  }
+  return { digest: hash.digest("hex"), entryCount: normalized.length };
+}
+function createSnapshotStatement(predicate) {
+  const changed = [...predicate.changed].sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+  return {
+    _type: IN_TOTO_STATEMENT_TYPE,
+    subject: [
+      {
+        name: `${predicate.repository}@${predicate.ref}`,
+        digest: {
+          sha256: predicate.snapshotDigest,
+          gitCommit: predicate.commitSha,
+          gitTree: predicate.treeSha
+        }
+      }
+    ],
+    predicateType: ATTIC_SNAPSHOT_PREDICATE,
+    predicate: { ...predicate, changed }
+  };
+}
+function signDsseEnvelope(payloadType, payload, privateKey, keyId) {
+  if (!payloadType || typeof payloadType !== "string") {
+    throw new Error("DSSE payloadType must be a non-empty string");
+  }
+  const keyObj = asEd25519PrivateKey(privateKey);
+  const payloadBytes = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+  const pae = dssePae(payloadType, payloadBytes);
+  const sigBytes = (0, import_node_crypto.sign)(null, pae, keyObj);
+  return {
+    payloadType,
+    payload: payloadBytes.toString("base64"),
+    signatures: [
+      {
+        keyid: keyId ?? ed25519KeyId(keyObj),
+        sig: sigBytes.toString("base64")
+      }
+    ]
+  };
+}
+
+// src/backend.ts
 function gitBlobSha(content) {
   const body = Buffer.from(content, "utf8");
-  return (0, import_node_crypto.createHash)("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
+  return (0, import_node_crypto2.createHash)("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
 }
 function normalizeRef(value) {
   const trimmed = value.trim().replace(/^\/+|\/+$/g, "");
@@ -20084,6 +20198,9 @@ var RefBackend = class _RefBackend {
     this.repo = repo;
     this.ref = ref;
     this.opts = opts;
+    if (opts.attestation) {
+      ed25519KeyId(opts.attestation.privateKey);
+    }
   }
   api;
   owner;
@@ -20169,6 +20286,15 @@ var RefBackend = class _RefBackend {
       this.staged.clear();
       return null;
     }
+    if (this.opts.attestation) {
+      const attPath = this.opts.attestation.path ?? DEFAULT_ATTESTATION_PATH;
+      const logPath = this.opts.attestation.logPath === void 0 ? DEFAULT_ATTESTATION_LOG_PATH : this.opts.attestation.logPath;
+      for (const [path] of pending) {
+        if (path === attPath || logPath !== null && path === logPath) {
+          throw new Error(`cannot manually stage "${path}" while DSSE attestation anchoring manages that path`);
+        }
+      }
+    }
     const blobs = [];
     for (const [path, content] of pending) {
       const res = await this.api.request(`${this.base}/git/blobs`, {
@@ -20197,7 +20323,96 @@ var RefBackend = class _RefBackend {
         ...this.opts.committer ? { author: this.opts.committer, committer: this.opts.committer } : {}
       }
     });
-    const newHead = commitRes.data.sha;
+    const dataCommitSha = commitRes.data.sha;
+    let newHead = dataCommitSha;
+    let finalTreeSha = treeRes.data.sha;
+    let attestation;
+    const extraBlobs = [];
+    if (this.opts.attestation) {
+      const attOpts = this.opts.attestation;
+      const attPath = attOpts.path ?? DEFAULT_ATTESTATION_PATH;
+      const logPath = attOpts.logPath === void 0 ? DEFAULT_ATTESTATION_LOG_PATH : attOpts.logPath;
+      const excludePaths = ["attestations/", attPath, ...logPath ? [logPath] : []];
+      const nextTree = new Map(this.tree);
+      for (const b of blobs) nextTree.set(b.path, b.sha);
+      const { digest: snapshotDigest, entryCount } = computeSnapshotDigest(nextTree, excludePaths);
+      const contentByPath = new Map(pending);
+      const changed = blobs.map((b) => {
+        const content = contentByPath.get(b.path) ?? "";
+        return {
+          path: b.path,
+          gitBlobSha1: b.sha,
+          sha256: (0, import_node_crypto2.createHash)("sha256").update(content, "utf8").digest("hex")
+        };
+      }).sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
+      const anchoredAt = (attOpts.now ? attOpts.now() : /* @__PURE__ */ new Date()).toISOString();
+      const statement = createSnapshotStatement({
+        repository: `${this.owner}/${this.repo}`,
+        ref: this.ref,
+        commitSha: dataCommitSha,
+        treeSha: treeRes.data.sha,
+        parentCommitSha: this.headSha,
+        snapshotDigest,
+        entryCount,
+        message,
+        anchoredAt,
+        changed
+      });
+      const keyId = attOpts.keyId ?? ed25519KeyId(attOpts.privateKey);
+      const envelope = signDsseEnvelope(
+        DSSE_IN_TOTO_PAYLOAD_TYPE,
+        JSON.stringify(statement),
+        attOpts.privateKey,
+        keyId
+      );
+      const latestContent = `${JSON.stringify(envelope, null, 2)}
+`;
+      const latestBlobRes = await this.api.request(`${this.base}/git/blobs`, {
+        method: "POST",
+        body: { content: Buffer.from(latestContent, "utf8").toString("base64"), encoding: "base64" }
+      });
+      extraBlobs.push({ path: attPath, sha: latestBlobRes.data.sha, content: latestContent });
+      if (logPath !== null) {
+        const existingLog = await this.read(logPath) ?? "";
+        const prefix = existingLog.length > 0 && !existingLog.endsWith("\n") ? `${existingLog}
+` : existingLog;
+        const nextLog = `${prefix}${JSON.stringify(envelope)}
+`;
+        const logBlobRes = await this.api.request(`${this.base}/git/blobs`, {
+          method: "POST",
+          body: { content: Buffer.from(nextLog, "utf8").toString("base64"), encoding: "base64" }
+        });
+        extraBlobs.push({ path: logPath, sha: logBlobRes.data.sha, content: nextLog });
+      }
+      const anchorTreeRes = await this.api.request(`${this.base}/git/trees`, {
+        method: "POST",
+        body: {
+          base_tree: treeRes.data.sha,
+          tree: extraBlobs.map((b) => ({ path: b.path, mode: "100644", type: "blob", sha: b.sha }))
+        }
+      });
+      finalTreeSha = anchorTreeRes.data.sha;
+      const anchorCommitRes = await this.api.request(`${this.base}/git/commits`, {
+        method: "POST",
+        body: {
+          message: `${message} [dsse-attestation]`,
+          tree: finalTreeSha,
+          parents: [dataCommitSha],
+          ...this.opts.committer ? { author: this.opts.committer, committer: this.opts.committer } : {}
+        }
+      });
+      newHead = anchorCommitRes.data.sha;
+      attestation = {
+        path: attPath,
+        logPath,
+        commitSha: dataCommitSha,
+        treeSha: treeRes.data.sha,
+        snapshotDigest,
+        keyId,
+        envelope,
+        statement
+      };
+    }
     try {
       if (this.headSha) {
         await this.api.request(`${this.base}/git/refs/${this.refPath}`, {
@@ -20227,11 +20442,16 @@ var RefBackend = class _RefBackend {
       throw err;
     }
     for (const b of blobs) this.tree.set(b.path, b.sha);
+    for (const b of extraBlobs) {
+      this.tree.set(b.path, b.sha);
+      this.cache.set(b.path, b.content);
+    }
     for (const [path, content] of this.staged) this.cache.set(path, content);
     this.staged.clear();
     this.headSha = newHead;
-    this.treeSha = treeRes.data.sha;
-    return { changed: blobs.map((b) => b.path).sort(), sha: newHead };
+    this.treeSha = finalTreeSha;
+    const allChanged = [...blobs.map((b) => b.path), ...extraBlobs.map((b) => b.path)].sort();
+    return attestation ? { changed: allChanged, sha: newHead, attestation } : { changed: allChanged, sha: newHead };
   }
   describe() {
     return `${this.owner}/${this.repo}@${this.ref}`;
@@ -20950,7 +21170,7 @@ function formatPreflight(result, nextCommand) {
 }
 
 // src/provenance.ts
-var import_node_crypto2 = require("node:crypto");
+var import_node_crypto3 = require("node:crypto");
 var import_node_fs = require("node:fs");
 var import_node_path2 = require("node:path");
 var REGISTRY = "https://registry.npmjs.org";
@@ -21208,12 +21428,12 @@ function extractFulcioExtensions(certificate) {
   if (!trimmed) throw new Error("certificate is empty");
   let x509;
   if (trimmed.includes("-----BEGIN CERTIFICATE-----")) {
-    x509 = new import_node_crypto2.X509Certificate(trimmed);
+    x509 = new import_node_crypto3.X509Certificate(trimmed);
   } else {
     const decoded = Buffer.from(trimmed, "base64");
     if (decoded.length === 0) throw new Error("certificate is empty");
     const text = decoded.toString("utf8");
-    x509 = text.includes("-----BEGIN CERTIFICATE-----") ? new import_node_crypto2.X509Certificate(text) : new import_node_crypto2.X509Certificate(decoded);
+    x509 = text.includes("-----BEGIN CERTIFICATE-----") ? new import_node_crypto3.X509Certificate(text) : new import_node_crypto3.X509Certificate(decoded);
   }
   const exts = parseX509Extensions(x509.raw);
   const rawRun = exts.get(OID_FULCIO_RUN_INVOCATION_URI);
@@ -22015,6 +22235,9 @@ async function runMode(mode, reportOnly) {
   const skipChecks = boolInput("skip-checks");
   const skipStatuses = boolInput("skip-statuses");
   const withJobs = boolInput("with-jobs");
+  const attestationKey = getInput("attestation-key").trim();
+  const attestationKeyId = getInput("attestation-key-id").trim() || void 0;
+  if (attestationKey) setSecret(attestationKey);
   const serverUrl = process.env.GITHUB_SERVER_URL ?? "https://github.com";
   const api = new Api({
     token,
@@ -22028,7 +22251,8 @@ async function runMode(mode, reportOnly) {
   );
   const backend = await RefBackend.open(api, hostOwner, hostRepo, ref, {
     committer: { name: "actions-attic", email: "actions-attic@users.noreply.github.com" },
-    warn: (m) => warning(m)
+    warn: (m) => warning(m),
+    ...attestationKey ? { attestation: { privateKey: attestationKey, ...attestationKeyId ? { keyId: attestationKeyId } : {} } } : {}
   });
   if (backend.isNew) {
     info(
@@ -22063,6 +22287,7 @@ async function runMode(mode, reportOnly) {
   setOutput("jobs-added", summary2.jobs);
   setOutput("committed", summary2.commit !== null);
   setOutput("commit-sha", summary2.commit?.sha ?? "");
+  setOutput("attestation-digest", summary2.commit?.attestation?.snapshotDigest ?? "");
   setOutput("backfill-frontier", summary2.frontier ?? "");
   setOutput("backfill-complete", summary2.archive.manifest.backfillComplete);
   setOutput("requests-used", summary2.requests);

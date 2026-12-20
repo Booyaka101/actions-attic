@@ -8,10 +8,22 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import { dirname, join, posix, relative, sep } from 'node:path';
 import { Api, HttpError } from './api.js';
+import {
+  type AttestationAnchorResult,
+  type AttestationSignerOptions,
+  DEFAULT_ATTESTATION_LOG_PATH,
+  DEFAULT_ATTESTATION_PATH,
+  DSSE_IN_TOTO_PAYLOAD_TYPE,
+  computeSnapshotDigest,
+  createSnapshotStatement,
+  ed25519KeyId,
+  signDsseEnvelope,
+} from './attestation.js';
 
 export interface CommitResult {
   changed: string[];
   sha: string | null;
+  attestation?: AttestationAnchorResult;
 }
 
 export interface Backend {
@@ -129,6 +141,13 @@ export function normalizeRef(value: string): string {
  * The ref does not have to be a branch. Outside `refs/heads/` it stays out of
  * the branch list, out of a default clone, and out of `on: push` triggers.
  */
+export interface RefBackendOptions {
+  committer?: { name: string; email: string };
+  warn?: (msg: string) => void;
+  /** Opt-in offline DSSE/Ed25519 attestation anchoring written on every commit. */
+  attestation?: AttestationSignerOptions;
+}
+
 export class RefBackend implements Backend {
   private tree = new Map<string, string>();
   private staged = new Map<string, string>();
@@ -142,18 +161,20 @@ export class RefBackend implements Backend {
     private readonly owner: string,
     private readonly repo: string,
     readonly ref: string,
-    private readonly opts: {
-      committer?: { name: string; email: string };
-      warn?: (msg: string) => void;
-    } = {},
-  ) {}
+    private readonly opts: RefBackendOptions = {},
+  ) {
+    if (opts.attestation) {
+      // Fail fast on malformed or non-Ed25519 signing keys before issuing API calls.
+      ed25519KeyId(opts.attestation.privateKey);
+    }
+  }
 
   static async open(
     api: Api,
     owner: string,
     repo: string,
     ref: string,
-    opts?: { committer?: { name: string; email: string }; warn?: (msg: string) => void },
+    opts?: RefBackendOptions,
   ): Promise<RefBackend> {
     const backend = new RefBackend(api, owner, repo, normalizeRef(ref), opts);
     await backend.load();
@@ -240,6 +261,16 @@ export class RefBackend implements Backend {
       return null;
     }
 
+    if (this.opts.attestation) {
+      const attPath = this.opts.attestation.path ?? DEFAULT_ATTESTATION_PATH;
+      const logPath = this.opts.attestation.logPath === undefined ? DEFAULT_ATTESTATION_LOG_PATH : this.opts.attestation.logPath;
+      for (const [path] of pending) {
+        if (path === attPath || (logPath !== null && path === logPath)) {
+          throw new Error(`cannot manually stage "${path}" while DSSE attestation anchoring manages that path`);
+        }
+      }
+    }
+
     const blobs: { path: string; sha: string }[] = [];
     for (const [path, content] of pending) {
       const res = await this.api.request<{ sha: string }>(`${this.base}/git/blobs`, {
@@ -272,7 +303,105 @@ export class RefBackend implements Backend {
       },
     });
 
-    const newHead = commitRes.data.sha;
+    const dataCommitSha = commitRes.data.sha;
+    let newHead = dataCommitSha;
+    let finalTreeSha = treeRes.data.sha;
+    let attestation: AttestationAnchorResult | undefined;
+    const extraBlobs: { path: string; sha: string; content: string }[] = [];
+
+    if (this.opts.attestation) {
+      const attOpts = this.opts.attestation;
+      const attPath = attOpts.path ?? DEFAULT_ATTESTATION_PATH;
+      const logPath = attOpts.logPath === undefined ? DEFAULT_ATTESTATION_LOG_PATH : attOpts.logPath;
+      const excludePaths = ['attestations/', attPath, ...(logPath ? [logPath] : [])];
+
+      const nextTree = new Map(this.tree);
+      for (const b of blobs) nextTree.set(b.path, b.sha);
+      const { digest: snapshotDigest, entryCount } = computeSnapshotDigest(nextTree, excludePaths);
+
+      const contentByPath = new Map(pending);
+      const changed = blobs
+        .map((b) => {
+          const content = contentByPath.get(b.path) ?? '';
+          return {
+            path: b.path,
+            gitBlobSha1: b.sha,
+            sha256: createHash('sha256').update(content, 'utf8').digest('hex'),
+          };
+        })
+        .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+
+      const anchoredAt = (attOpts.now ? attOpts.now() : new Date()).toISOString();
+      const statement = createSnapshotStatement({
+        repository: `${this.owner}/${this.repo}`,
+        ref: this.ref,
+        commitSha: dataCommitSha,
+        treeSha: treeRes.data.sha,
+        parentCommitSha: this.headSha,
+        snapshotDigest,
+        entryCount,
+        message,
+        anchoredAt,
+        changed,
+      });
+
+      const keyId = attOpts.keyId ?? ed25519KeyId(attOpts.privateKey);
+      const envelope = signDsseEnvelope(
+        DSSE_IN_TOTO_PAYLOAD_TYPE,
+        JSON.stringify(statement),
+        attOpts.privateKey,
+        keyId,
+      );
+
+      const latestContent = `${JSON.stringify(envelope, null, 2)}\n`;
+      const latestBlobRes = await this.api.request<{ sha: string }>(`${this.base}/git/blobs`, {
+        method: 'POST',
+        body: { content: Buffer.from(latestContent, 'utf8').toString('base64'), encoding: 'base64' },
+      });
+      extraBlobs.push({ path: attPath, sha: latestBlobRes.data.sha, content: latestContent });
+
+      if (logPath !== null) {
+        const existingLog = (await this.read(logPath)) ?? '';
+        const prefix = existingLog.length > 0 && !existingLog.endsWith('\n') ? `${existingLog}\n` : existingLog;
+        const nextLog = `${prefix}${JSON.stringify(envelope)}\n`;
+        const logBlobRes = await this.api.request<{ sha: string }>(`${this.base}/git/blobs`, {
+          method: 'POST',
+          body: { content: Buffer.from(nextLog, 'utf8').toString('base64'), encoding: 'base64' },
+        });
+        extraBlobs.push({ path: logPath, sha: logBlobRes.data.sha, content: nextLog });
+      }
+
+      const anchorTreeRes = await this.api.request<{ sha: string }>(`${this.base}/git/trees`, {
+        method: 'POST',
+        body: {
+          base_tree: treeRes.data.sha,
+          tree: extraBlobs.map((b) => ({ path: b.path, mode: '100644', type: 'blob', sha: b.sha })),
+        },
+      });
+      finalTreeSha = anchorTreeRes.data.sha;
+
+      const anchorCommitRes = await this.api.request<{ sha: string }>(`${this.base}/git/commits`, {
+        method: 'POST',
+        body: {
+          message: `${message} [dsse-attestation]`,
+          tree: finalTreeSha,
+          parents: [dataCommitSha],
+          ...(this.opts.committer ? { author: this.opts.committer, committer: this.opts.committer } : {}),
+        },
+      });
+      newHead = anchorCommitRes.data.sha;
+      attestation = {
+        path: attPath,
+        logPath,
+        commitSha: dataCommitSha,
+        treeSha: treeRes.data.sha,
+        snapshotDigest,
+        keyId,
+        envelope,
+        statement,
+      };
+    }
+
     try {
       if (this.headSha) {
         await this.api.request(`${this.base}/git/refs/${this.refPath}`, {
@@ -304,11 +433,16 @@ export class RefBackend implements Backend {
     }
 
     for (const b of blobs) this.tree.set(b.path, b.sha);
+    for (const b of extraBlobs) {
+      this.tree.set(b.path, b.sha);
+      this.cache.set(b.path, b.content);
+    }
     for (const [path, content] of this.staged) this.cache.set(path, content);
     this.staged.clear();
     this.headSha = newHead;
-    this.treeSha = treeRes.data.sha;
-    return { changed: blobs.map((b) => b.path).sort(), sha: newHead };
+    this.treeSha = finalTreeSha;
+    const allChanged = [...blobs.map((b) => b.path), ...extraBlobs.map((b) => b.path)].sort();
+    return attestation ? { changed: allChanged, sha: newHead, attestation } : { changed: allChanged, sha: newHead };
   }
 
   describe(): string {
