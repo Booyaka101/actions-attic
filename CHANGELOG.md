@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.8.0 - 2026-12-20
+
+### Added
+
+- Opt-in offline DSSE v1.0 + Ed25519 attestation anchoring and verification (`src/attestation.ts`,
+  re-exported from `src/exports.ts`) using Node's built-in `node:crypto` with zero external crypto
+  dependencies: `dssePae`, `ed25519KeyId`, `generateAttestationKeyPair`, `computeSnapshotDigest`,
+  `createSnapshotStatement`, `signDsseEnvelope`, `verifyDsseEnvelope`, and `verifySnapshotAttestation`.
+- `RefBackend` `attestation` option (`src/backend.ts`): when enabled, `commitOnce()` creates the
+  data commit, signs an in-toto Statement v1 DSSE envelope binding the repository, ref, data commit
+  SHA, tree SHA, parent commit SHA, changed blob digests, and canonical snapshot SHA-256 digest,
+  writes `attestations/latest.dsse.json` (plus append-only `attestations/anchors.jsonl` unless
+  `logPath: null`), and updates the git ref once atomically (retried cleanly on 409/422 races).
+  Default unsigned behavior is unchanged.
+- Optional Action inputs `attestation-key` (masked as secret) and `attestation-key-id`, plus
+  `attestation-digest` output (`action.yml`, `src/action.ts`, rebuilt `dist/index.cjs`).
+
 ## 1.7.0 - 2026-12-16
 
 ### Added

@@ -4,8 +4,38 @@ export { Api, BudgetExhausted, HttpError, NetworkError } from './api.js';
 export type { ApiOptions, ListOptions, ListResult, RetentionSettings } from './api.js';
 export { Archive, SCHEMA_VERSION, emptyManifest, jobsDonePath, parseJsonl, recordPath, runAttemptKey, shaPath } from './archive.js';
 export type { CheckRecord, JobRecord, Kind, Manifest, RunRecord, StatusRecord, StepRecord } from './archive.js';
+export {
+  ATTIC_SNAPSHOT_PREDICATE,
+  DEFAULT_ATTESTATION_LOG_PATH,
+  DEFAULT_ATTESTATION_PATH,
+  DSSE_IN_TOTO_PAYLOAD_TYPE,
+  IN_TOTO_STATEMENT_TYPE,
+  computeSnapshotDigest,
+  createSnapshotStatement,
+  dssePae,
+  ed25519KeyId,
+  generateAttestationKeyPair,
+  signDsseEnvelope,
+  verifyDsseEnvelope,
+  verifySnapshotAttestation,
+} from './attestation.js';
+export type {
+  AttestationAnchorResult,
+  AttestationSignerOptions,
+  AtticSnapshotPredicate,
+  DsseEnvelope,
+  DsseSignature,
+  InTotoStatement,
+  InTotoSubject,
+  KeyInput,
+  SnapshotChangedEntry,
+  VerifyDsseOptions,
+  VerifyDsseResult,
+  VerifySnapshotAttestationOptions,
+  VerifySnapshotAttestationResult,
+} from './attestation.js';
 export { BranchBackend, FsBackend, RefBackend, gitBlobSha, normalizeRef } from './backend.js';
-export type { Backend, CommitResult } from './backend.js';
+export type { Backend, CommitResult, RefBackendOptions } from './backend.js';
 export { backfill, backfillMessage, remainingMonths } from './backfill.js';
 export type { BackfillOptions, BackfillResult } from './backfill.js';
 export {
