@@ -20104,6 +20104,9 @@ function ed25519KeyId(key) {
   const digest = (0, import_node_crypto.createHash)("sha256").update(der).digest("hex");
   return `sha256:${digest}`;
 }
+function assertEd25519PrivateKey(key) {
+  return ed25519KeyId(asEd25519PrivateKey(key));
+}
 function dssePae(payloadType, payload) {
   const typeBytes = Buffer.from(payloadType, "utf8");
   return Buffer.concat([
@@ -20199,7 +20202,7 @@ var RefBackend = class _RefBackend {
     this.ref = ref;
     this.opts = opts;
     if (opts.attestation) {
-      ed25519KeyId(opts.attestation.privateKey);
+      assertEd25519PrivateKey(opts.attestation.privateKey);
     }
   }
   api;

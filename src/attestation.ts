@@ -160,6 +160,11 @@ export function ed25519KeyId(key: KeyInput): string {
   return `sha256:${digest}`;
 }
 
+/** Validate that `key` is a usable Ed25519 private key and return its deterministic key ID. */
+export function assertEd25519PrivateKey(key: KeyInput): string {
+  return ed25519KeyId(asEd25519PrivateKey(key));
+}
+
 /** Convenience generator for Ed25519 PEM key pairs using `node:crypto`. */
 export function generateAttestationKeyPair(): { privateKeyPem: string; publicKeyPem: string; keyId: string } {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');

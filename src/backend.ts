@@ -14,6 +14,7 @@ import {
   DEFAULT_ATTESTATION_LOG_PATH,
   DEFAULT_ATTESTATION_PATH,
   DSSE_IN_TOTO_PAYLOAD_TYPE,
+  assertEd25519PrivateKey,
   computeSnapshotDigest,
   createSnapshotStatement,
   ed25519KeyId,
@@ -164,8 +165,8 @@ export class RefBackend implements Backend {
     private readonly opts: RefBackendOptions = {},
   ) {
     if (opts.attestation) {
-      // Fail fast on malformed or non-Ed25519 signing keys before issuing API calls.
-      ed25519KeyId(opts.attestation.privateKey);
+      // Fail fast on malformed, public-only, or non-Ed25519 signing keys before issuing API calls.
+      assertEd25519PrivateKey(opts.attestation.privateKey);
     }
   }
 
