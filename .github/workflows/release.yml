@@ -1,0 +1,65 @@
+name: Release
+
+# Publishes actions-attic to npm when a v*.*.* tag is pushed, authenticating by
+# npm OIDC Trusted Publishing rather than a long-lived NPM_TOKEN. Provenance is
+# generated on that path, and no NODE_AUTH_TOKEN is set so npm never skips the
+# OIDC token exchange.
+#
+# The npmjs.com trusted publisher config must name:
+#   Booyaka101 / actions-attic / release.yml
+#
+# setup-node@v7 is required so registry-url does not write a dummy _authToken
+# into .npmrc. The v*.*.* tag filter prevents floating major-tag pushes (v1)
+# from re-triggering a publish run.
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      # Trusted publishing requires npm >= 11.5.1 and Node >= 22.14.0.
+      - name: Meet the trusted-publishing version floor
+        run: |
+          set -euo pipefail
+          npm install -g npm@^11.5.1
+          node --version
+          npm --version
+
+      # No dependency cache in the publish job to prevent shared cache poisoning.
+      - run: npm ci
+      - run: npm run build
+      - run: npm test
+
+      # The bundle is committed and runs directly on consumers' runners, so it
+      # gets a signed provenance statement. Verify with:
+      #   gh attestation verify dist/<file> --repo Booyaka101/actions-attic
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: 'dist/*'
+
+      - name: Publish to npm
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./package.json').version")
+          if npm view "actions-attic@$VERSION" version >/dev/null 2>&1; then
+            echo "actions-attic@$VERSION is already on the registry, nothing to do." >> "$GITHUB_STEP_SUMMARY"
+          else
+            npm publish --provenance --access public
+            echo "Published actions-attic@$VERSION with provenance." >> "$GITHUB_STEP_SUMMARY"
+          fi
