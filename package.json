@@ -29,6 +29,7 @@
     "url": "git+https://github.com/Booyaka101/actions-attic.git"
   },
   "license": "MIT",
+  "funding": "https://github.com/sponsors/Booyaka101",
   "author": "Booyaka101",
   "type": "module",
   "bin": {

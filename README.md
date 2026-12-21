@@ -691,6 +691,10 @@ The screenshots in `docs/` are rendered from the verbatim session captures in `d
 Nothing in those captures is edited by hand; to refresh them, re-run the commands shown at the
 top of each file.
 
+## Support
+
+If `actions-attic` saves your team from losing CI history, consider [sponsoring development on GitHub Sponsors](https://github.com/sponsors/Booyaka101).
+
 ## First distribution step
 
 Post in [community discussion #138249](https://github.com/orgs/community/discussions/138249), the two-year-old thread where people have been asking GitHub for exactly this, still labelled "In Backlog". That is where the audience already is, and the October 1 date makes it timely.
