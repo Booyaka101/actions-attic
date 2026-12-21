@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.8.1 - 2026-12-21
+
+### Changed
+
+- Publish via npm OIDC Trusted Publishing with SLSA provenance.
+
 ## 1.8.0 - 2026-12-20
 
 ### Added
