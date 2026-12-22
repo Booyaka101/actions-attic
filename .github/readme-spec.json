@@ -1,0 +1,53 @@
+{
+  "title": "actions-attic",
+  "repo_slug": "actions-attic",
+  "category": "CI ARCHIVE",
+  "meta_right": "v1.8.1 · NODE 22.5+ · MIT",
+  "tagline": "Archive workflow runs, checks, statuses, and jobs inside your repo before GitHub retention deletes them.",
+  "schematic": "lint",
+  "status": "ok",
+  "metrics": [
+    ["NPM DOWNLOADS", "641 / wk"],
+    ["RUNTIME", "Node 22.5+ / 1 dep"],
+    ["ARCHIVE REF", "refs/attic/archive"],
+    ["PROVENANCE", "npm + PyPI PEP 740"]
+  ],
+  "buttons": [
+    {"label": "QUICK START", "primary": true},
+    {"label": "CLI & MODES"},
+    {"label": "RELEASE v1.8.1"}
+  ],
+  "pipeline": [
+    {"title": "1. WINDOW WALK", "lines": ["Monthly backfill split", "Under 1,000-run API cap"]},
+    {"title": "2. CHECKPOINT", "lines": ["Month, window & page", "Budget-safe resume"]},
+    {"title": "3. ARCHIVE REF", "lines": ["refs/attic/archive", "Sorted, deduped JSONL"], "accent": true},
+    {"title": "4. AUDIT GATES", "lines": ["preflight --verify-runs", "npm & PyPI provenance"]},
+    {"title": "5. INDEX & QUERY", "lines": ["node:sqlite attic.db", "flake, show-run, stats"]}
+  ],
+  "telemetry_chart": {
+    "subtitle": "API REQUESTS VS 800 BUDGET",
+    "rows": [
+      {"label": "numpy/numpy (10,829 runs)", "pct": 0.50, "value": "400 reqs (6,981 checks)", "tone": "accent"},
+      {"label": "runner-drift (432 jobs)", "pct": 0.23, "value": "184 reqs (4,076 steps)", "tone": "neutral"},
+      {"label": "cli/cli backfill (7,148)", "pct": 0.11, "value": "85 reqs (3 resumes)", "tone": "forest"},
+      {"label": "cli/cli preflight (22,715)", "pct": 0.05, "value": "27 reqs (exact count)", "tone": "forest"}
+    ]
+  },
+  "demo": {
+    "title": "actions-attic · bash",
+    "lines": [
+      {"kind": "cmd", "text": "npx actions-attic sync Booyaka101/actions-attic --with-jobs --months 3 --archive ./attic"},
+      {"kind": "dim", "text": "attic: backfill 2026-10..2026-12 (6 runs, 36 jobs)"},
+      {"kind": "out", "text": "wrote 11 files to ./attic (6 runs, 36 checks, 0 statuses, 36 jobs new)"},
+      {"kind": "ok", "text": "21 API requests used  |  backfill complete"},
+      {"kind": "cmd", "text": "npx actions-attic build --archive ./attic"},
+      {"kind": "out", "text": "indexed 6 runs, 36 checks, 0 statuses, 36 jobs (300 steps) across 2 months"},
+      {"kind": "ok", "text": "ci: 6 jobs, 36 decided job runs  |  0.0% failed"}
+    ]
+  },
+  "telemetry": {
+    "github_release": true,
+    "npm": "actions-attic",
+    "downloads_metric_index": 0
+  }
+}

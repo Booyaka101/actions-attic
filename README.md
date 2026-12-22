@@ -1,4 +1,58 @@
-# actions-attic
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/banner-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/banner-light.svg" />
+  <img alt="actions-attic hero banner" src=".github/assets/banner-dark.svg" width="100%" />
+</picture>
+
+<p align="center">
+  <a href="#quick-start">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-1-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-1-light.svg" />
+      <img alt="Quick Start" src=".github/assets/btn-1-dark.svg" height="34" />
+    </picture>
+  </a>
+  &nbsp;
+  <a href="#the-cli">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-2-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-2-light.svg" />
+      <img alt="CLI and Modes" src=".github/assets/btn-2-dark.svg" height="34" />
+    </picture>
+  </a>
+  &nbsp;
+  <a href="https://github.com/Booyaka101/actions-attic/releases/tag/v1.8.1">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
+      <img alt="Release v1.8.1" src=".github/assets/btn-3-dark.svg" height="34" />
+    </picture>
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Booyaka101/actions-attic/actions/workflows/ci.yml"><img alt="CI status" src="https://img.shields.io/github/actions/workflow/status/Booyaka101/actions-attic/ci.yml?branch=main&amp;style=flat-square&amp;label=CI&amp;labelColor=181816&amp;color=1f6f4a" /></a>
+  <a href="https://github.com/Booyaka101/actions-attic/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/Booyaka101/actions-attic?style=flat-square&amp;label=release&amp;labelColor=181816&amp;color=c24d2c" /></a>
+  <a href="https://www.npmjs.com/package/actions-attic"><img alt="npm version" src="https://img.shields.io/npm/v/actions-attic?style=flat-square&amp;label=npm&amp;labelColor=181816&amp;color=c24d2c" /></a>
+  <img alt="Node requirement" src="https://img.shields.io/badge/node-%3E%3D22.5-1f6f4a?style=flat-square&amp;labelColor=181816" />
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-5c5a54?style=flat-square&amp;labelColor=181816" /></a>
+</p>
+
+<p align="center">
+  <a href="#quick-start">Quick Start</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#architecture">Architecture</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#the-cli">The CLI</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#preflight-and-retention-cutoff">Preflight</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#provenance">Provenance</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#telemetry">Telemetry</a>
+  &nbsp;&middot;&nbsp;
+  <a href="#reference">Reference</a>
+</p>
 
 > "Starting October 1, 2026, checks, workflow runs, and statuses will be governed by the same Actions retention setting."
 > Until now they "were retained for 400+ days regardless of your retention configuration". "For public repositories, the maximum retention for checks, workflow runs, and statuses is 90 days."
@@ -8,7 +62,27 @@
 
 GitHub tells you to export. It does not ship an exporter. This is one.
 
-actions-attic keeps a permanent, plain-text archive of a repository's workflow runs, check runs, commit statuses, and optionally workflow jobs and steps **inside the repository itself**, on a git ref of its own. No hosted service, no database to run, no credentials beyond the token the workflow already has.
+`actions-attic` keeps a permanent, plain-text archive of a repository's workflow runs, check runs, commit statuses, and optionally workflow jobs and steps **inside the repository itself**, on a git ref of its own (`refs/attic/archive`). No hosted service, no database to run, no credentials beyond the token the workflow already has.
+
+<p align="center">
+  <img alt="The Action's first run creates the ref and backfills; the next night finds nothing new" src="docs/action.png" width="100%" />
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/demo-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/demo-light.svg" />
+    <img alt="actions-attic terminal replay" src=".github/assets/demo-dark.svg" width="100%" />
+  </picture>
+</p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
+
+## Quick Start
 
 Add this to `.github/workflows/attic.yml`:
 
@@ -25,19 +99,38 @@ jobs:
       - uses: Booyaka101/actions-attic@v1
 ```
 
-The first run creates `refs/attic/archive` and starts walking history backwards. If it runs out of
-request budget it commits what it has and resumes the next night. Once history is captured, each run
-takes seconds and makes no commit when nothing changed.
+The first run creates `refs/attic/archive` and starts walking history backwards. If it runs out of request budget it commits what it has and resumes the next night. Once history is captured, each run takes seconds and makes no commit when nothing changed.
 
-That ref is deliberately not a branch. It stays out of the branch list, out of a normal `git clone`,
-out of the pull request base picker, and, importantly, out of `on: push` triggers. A repository with
-`on: push: branches: ['**']` would otherwise get a CI run every night forever because of us.
+That ref is deliberately not a branch. It stays out of the branch list, out of a normal `git clone`, out of the pull request base picker, and, importantly, out of `on: push` triggers. A repository with `on: push: branches: ['**']` would otherwise get a CI run every night forever because of us.
 
-![The Action's first run creates the ref and backfills; the next night finds nothing new](docs/action.png)
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img alt="The job summary after each run" src="docs/job-summary.png" width="100%" /><br />
+      <sub>Job summary after each run</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img alt="Three budget-limited runs backfilling cli/cli" src="docs/backfill.png" width="100%" /><br />
+      <sub>Three budget-limited runs backfilling cli/cli</sub>
+    </td>
+  </tr>
+</table>
 
-![The job summary after each run](docs/job-summary.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
 
-## What it archives
+## Architecture
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/pipeline-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/pipeline-light.svg" />
+  <img alt="actions-attic architecture pipeline" src=".github/assets/pipeline-dark.svg" width="100%" />
+</picture>
+
+### What it archives
 
 | Path | Contents |
 | --- | --- |
@@ -51,13 +144,19 @@ out of the pull request base picker, and, importantly, out of `on: push` trigger
 
 JSONL, sorted, deduped. A month with no runs gets no file. A run that was re-attempted keeps every attempt as its own record.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
+
 ## The CLI
 
-```
+```bash
 npm i -g actions-attic     # or: npx actions-attic --help
 ```
 
-```
+```text
 actions-attic sync <owner/repo>          top up new runs, then continue the backfill
 actions-attic backfill <owner/repo>      walk history backwards only
 actions-attic incremental <owner/repo>   append new runs only
@@ -71,20 +170,27 @@ actions-attic stats                      what the archive currently holds
 actions-attic runs                       archived runs as JSON lines
 ```
 
-The CLI writes to a directory instead of a ref, so you can archive from your laptop, and `pull`
-brings an archive the Action wrote back down to read locally. It takes the token from `--token`,
-`GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
+The CLI writes to a directory instead of a ref, so you can archive from your laptop, and `pull` brings an archive the Action wrote back down to read locally. It takes the token from `--token`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
 
-### Real output
+<table>
+  <tr>
+    <td width="50%" align="center" valign="top">
+      <img alt="Archive, index and read" src="docs/cli.png" width="100%" /><br />
+      <sub>Archive, index and read (sync, stats, build, flake, show-run, preflight)</sub>
+    </td>
+    <td width="50%" align="center" valign="top">
+      <img alt="Checking a published package's provenance against the attic" src="docs/provenance.png" width="100%" /><br />
+      <sub>Checking npm provenance against the attic</sub>
+    </td>
+  </tr>
+</table>
 
-Archiving two months of [`cli/cli`](https://github.com/cli/cli), a repository with several thousand
-runs a month, on a deliberately tiny 30-request budget so the resume path is exercised:
+<details>
+<summary><strong>Real output: cli/cli 2-month budget-limited backfill (text)</strong></summary>
 
-![Three budget-limited runs backfilling cli/cli](docs/backfill.png)
+Archiving two months of [`cli/cli`](https://github.com/cli/cli), a repository with several thousand runs a month, on a deliberately tiny 30-request budget so the resume path is exercised:
 
-<details><summary>the same session as text</summary>
-
-```
+```text
 $ npx actions-attic backfill cli/cli --archive ./attic --months 2 --max-requests 30 --no-checks --no-statuses
 2026-08-01..2026-08-31 hits the 1000-result cap; splitting
 2026-08-01..2026-08-15 hits the 1000-result cap; splitting
@@ -120,23 +226,16 @@ $ npx actions-attic flake "Unit and Integration Tests" --since 2026-07 --until 2
 Unit and Integration Tests: 272 runs, 266 success, 6 failure, flake rate 2.2% (peak 2026-07 at 2.2%)
 ```
 
+85 requests, 7,148 runs, no duplicates. The archived counts match what the API reported for the same windows exactly: 3,133 for July and 4,015 for August. That was before GitHub capped `total_count` at 2,500, so a single query for either month now reads 2,500. The `flake` line is checked against the live API for the same window too, where `status=success` reports 266 and `status=failure` reports 6.
+
+`flake` counts only runs that concluded `success` or `failure`; cancelled, skipped and still-running runs are not flake signal. The peak is the worst month by failure rate.
+
 </details>
 
-85 requests, 7,148 runs, no duplicates. The archived counts match what the API reported for the same
-windows exactly: 3,133 for July and 4,015 for August. That was before GitHub capped `total_count` at
-2,500, so a single query for either month now reads 2,500. The `flake` line is checked against the live
-API for the same window too, where `status=success` reports 266 and `status=failure` reports 6.
+<details>
+<summary><strong>Real output: archive, index, and read Booyaka101/runner-drift (text)</strong></summary>
 
-`flake` counts only runs that concluded `success` or `failure`; cancelled, skipped and still-running
-runs are not flake signal. The peak is the worst month by failure rate.
-
-Archiving a small repository from a laptop, then indexing and reading it back:
-
-![Archive, index and read](docs/cli.png)
-
-<details><summary>the same session as text</summary>
-
-```
+```text
 $ npx actions-attic sync Booyaka101/runner-drift --with-jobs --months 4 --archive ./scratch/shots-attic
 backfilling 2026-12
 2026-12: fetching checks/statuses for 1 new commit
@@ -233,21 +332,18 @@ job requests estimate: at least 49 API requests (0 archived missing jobs, 49 una
 Unarchived and at risk: 49 runs, 202 check runs, 0 statuses. Run: actions-attic backfill Booyaka101/runner-drift --archive ./scratch/shots-attic --with-jobs
 ```
 
+`pull` does the same for an archive the Action already wrote to a ref, so you never have to remember a refspec.
+
 </details>
 
-`pull` does the same for an archive the Action already wrote to a ref, so you never have to
-remember a refspec.
+<details>
+<summary><strong>Archiving jobs, matrix flake rates, and step timings</strong></summary>
 
-### Archiving jobs, matrix flake rates, and step timings
-
-Pass `--with-jobs` (or `with-jobs: true` in the Action) to also archive per-job metadata,
-runner labels, and step timings (`1+` API call per run attempt, so it defaults to off).
-Interrupted runs checkpoint both `jobs/` and `jobs-done/`, and expired runs returning
-`404`/`410` are marked checked so they never stall a backfill.
+Pass `--with-jobs` (or `with-jobs: true` in the Action) to also archive per-job metadata, runner labels, and step timings (`1+` API call per run attempt, so it defaults to off). Interrupted runs checkpoint both `jobs/` and `jobs-done/`, and expired runs returning `404`/`410` are marked checked so they never stall a backfill.
 
 A real run against this repository (`Booyaka101/actions-attic`):
 
-```
+```text
 $ actions-attic sync Booyaka101/actions-attic --with-jobs --months 3 --archive ./attic
 backfilling 2026-12
 2026-12: fetching checks/statuses for 2 new commits
@@ -275,26 +371,45 @@ ci: 6 jobs, 36 decided job runs
   test (windows-latest, 24.x)     6        6        0    0.0%  -
 ```
 
-`flake --by-job` joins jobs to runs by `(run_id, run_attempt)` so jobs from other
-workflows never leak in, ignores cancelled/skipped jobs, and splits same-name matrix
-legs by runner labels whenever a single attempt has multiple jobs sharing a name.
-`flake --by-step` uses the same join and matrix splitting to report per-step failure
-rates alongside nearest-rank `p50` and `p95` step durations, and cannot be combined
-with `--by-job`.
+`flake --by-job` joins jobs to runs by `(run_id, run_attempt)` so jobs from other workflows never leak in, ignores cancelled/skipped jobs, and splits same-name matrix legs by runner labels whenever a single attempt has multiple jobs sharing a name. `flake --by-step` uses the same join and matrix splitting to report per-step failure rates alongside nearest-rank `p50` and `p95` step durations, and cannot be combined with `--by-job`.
 
-## What is past this repository's retention cutoff?
+</details>
 
-`preflight` answers exactly that: it resolves the retention window (an explicit
-`--retention-days`, else the repository's own retention setting, else GitHub's 90-day
-platform default), counts the remote runs, check runs and commit statuses created before
-the cutoff, and reports how many of them are not in the attic yet. With
-`--fail-on-unarchived` it exits 1 while anything is unprotected, so it works as a scheduled
-gate; `--json` prints the structured result and nothing else.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
 
-A real session against [`Booyaka101/rimpatch`](https://github.com/Booyaka101/rimpatch),
-using `--retention-days 5` so its young history has something at risk:
+## Preflight and Retention Cutoff
 
+`preflight` resolves the retention window (an explicit `--retention-days`, else the repository's own retention setting, else GitHub's 90-day platform default), counts remote runs, check runs and commit statuses created before the cutoff, and reports how many are not in the attic yet. With `--fail-on-unarchived` it exits 1 while anything is unprotected, so it works as a scheduled gate; `--json` prints the structured result and nothing else.
+
+```diff
+- at risk: 14 runs, 112 check runs, 0 statuses
+- already archived: 0 runs, 0 check runs, 0 statuses
+- Unarchived and at risk: 14 runs, 112 check runs, 0 statuses. (exit 1)
++ at risk: 14 runs, 112 check runs, 0 statuses
++ already archived: 14 runs, 112 check runs, 0 statuses
++ Nothing at risk. 126 records already in the attic. (exit 0)
 ```
+
+The Action runs it on a schedule with `mode: preflight`:
+
+```yaml
+      - uses: Booyaka101/actions-attic@v1
+        with:
+          mode: preflight
+          verify-runs: true
+          fail-on-unarchived: true
+```
+
+<details>
+<summary><strong>Preflight sessions, run-ID verification, and CircleCI commit statuses</strong></summary>
+
+A real session against [`Booyaka101/rimpatch`](https://github.com/Booyaka101/rimpatch), using `--retention-days 5` so its young history has something at risk:
+
+```text
 $ npx actions-attic preflight Booyaka101/rimpatch --retention-days 5 --fail-on-unarchived
 Booyaka101/rimpatch has no archive at refs/attic/archive yet
 fetching checks/statuses for 7 commits not yet in the archive
@@ -321,52 +436,17 @@ already archived: 14 runs, 112 check runs, 0 statuses
 Nothing at risk. 126 records already in the attic.
 ```
 
-The first command exited 1, the last exited 0. By default preflight compares against the
-`refs/attic/archive` ref the Action writes; `--archive` compares against a local directory
-instead. Counting runs costs one request while fewer than 2,500 are at risk and the archive
-agrees, and one more per month when it does not. Since
-[2026-09-25](https://github.blog/changelog/2026-09-25-changes-to-query-results-in-the-github-actions-api-and-ui)
-GitHub caps `total_count` at 2,500 on a filtered query, so past that preflight counts month by
-month and halves any window that still reads 2,500, two more requests each time, until every
-count is exact. Past the cap, empty months before a repository's first run are skipped a few
-requests at a time, so `cli/cli`, created in 2019 with no runs left from before 2025-08, takes
-27 count requests for its 22,715 at risk. [`qtu11/SipMart`](https://github.com/qtu11/SipMart),
-3,838 runs, takes 10. Checks and statuses are read from the archive, plus a per-commit fetch for
-only the commits the archive has not covered, so a populated attic makes preflight cheap and
-an empty one costs about what the backfill it recommends would.
+The first command exited 1, the last exited 0. By default preflight compares against the `refs/attic/archive` ref the Action writes; `--archive` compares against a local directory instead. Counting runs costs one request while fewer than 2,500 are at risk and the archive agrees, and one more per month when it does not. Since [2026-09-25](https://github.blog/changelog/2026-09-25-changes-to-query-results-in-the-github-actions-api-and-ui) GitHub caps `total_count` at 2,500 on a filtered query, so past that preflight counts month by month and halves any window that still reads 2,500, two more requests each time, until every count is exact. Past the cap, empty months before a repository's first run are skipped a few requests at a time, so `cli/cli`, created in 2019 with no runs left from before 2025-08, takes 27 count requests for its 22,715 at risk. [`qtu11/SipMart`](https://github.com/qtu11/SipMart), 3,838 runs, takes 10. Checks and statuses are read from the archive, plus a per-commit fetch for only the commits the archive has not covered, so a populated attic makes preflight cheap and an empty one costs about what the backfill it recommends would.
 
-For a gate that compares workflow run IDs even when the totals match, use
-`actions-attic preflight <owner/repo> --verify-runs --fail-on-unarchived`. This lists all
-workflow runs GitHub still returns from before the cutoff and compares their IDs with the
-archive. It can use more API requests than the default count-based check. It errors rather
-than reporting a partial result if it runs out of request budget, receives inconsistent run
-pages, or hits GitHub's listing cap within a single second. On success, `--json` and the
-Action's `preflight-json` output include `"runComparison": "ids"`.
+For a gate that compares workflow run IDs even when the totals match, use `actions-attic preflight <owner/repo> --verify-runs --fail-on-unarchived`. This lists all workflow runs GitHub still returns from before the cutoff and compares their IDs with the archive. It can use more API requests than the default count-based check. It errors rather than reporting a partial result if it runs out of request budget, receives inconsistent run pages, or hits GitHub's listing cap within a single second. On success, `--json` and the Action's `preflight-json` output include `"runComparison": "ids"`.
 
-This check covers run IDs visible to the token, not individual re-run attempts or runs
-GitHub has already deleted. Check runs and commit statuses still use the per-commit lookup
-described above.
+This check covers run IDs visible to the token, not individual re-run attempts or runs GitHub has already deleted. Check runs and commit statuses still use the per-commit lookup described above.
 
-Pass `--with-jobs` (or `with-jobs: true` with `mode: preflight`) to also estimate the
-minimum job API requests needed for at-risk runs (`archivedRunsMissingJobs + unarchivedRuns`),
-counting archived attempts present in `jobs-done/` vs missing. When `--with-jobs` is off,
-preflight makes zero extra reads and omits `jobs` from `--json`.
+Pass `--with-jobs` (or `with-jobs: true` with `mode: preflight`) to also estimate the minimum job API requests needed for at-risk runs (`archivedRunsMissingJobs + unarchivedRuns`), counting archived attempts present in `jobs-done/` vs missing. When `--with-jobs` is off, preflight makes zero extra reads and omits `jobs` from `--json`.
 
-The Action runs it on a schedule with `mode: preflight`:
+Checks and statuses come from the same walk. One month of [`numpy/numpy`](https://github.com/numpy/numpy), which still uses CircleCI commit statuses alongside Actions checks:
 
-```yaml
-      - uses: Booyaka101/actions-attic@v1
-        with:
-          mode: preflight
-          verify-runs: true
-          fail-on-unarchived: true
-```
-
-Checks and statuses come from the same walk. One month of
-[`numpy/numpy`](https://github.com/numpy/numpy), which still uses CircleCI commit statuses alongside
-Actions checks:
-
-```
+```text
 $ npx actions-attic backfill numpy/numpy --archive ./attic-numpy --months 1 --max-requests 400
 2026-08: fetching checks/statuses for 680 new commits
 stopping inside 2026-08; the next run resumes at the windows still outstanding
@@ -386,53 +466,42 @@ $ npx actions-attic flake "Linux tests" --archive ./attic-numpy
 Linux tests: 460 runs, 418 success, 42 failure, flake rate 9.1% (peak 2026-08 at 9.1%)
 ```
 
-That run stopped on its request ceiling with the month's checks half done. The next invocation picks
-up at the commits still outstanding rather than starting over, and the SQLite row counts match the
-JSONL line counts exactly.
+That run stopped on its request ceiling with the month's checks half done. The next invocation picks up at the commits still outstanding rather than starting over, and the SQLite row counts match the JSONL line counts exactly.
 
-## Does a published package still point at a run that exists?
+</details>
 
-A package published with npm provenance carries a signed SLSA v1 statement whose
-`runDetails.metadata.invocationId` is the Actions run URL, built as `server_url` +
-repository + `/actions/runs/` + `run_id` + `/attempts/` + `run_attempt`. That URL is the one
-link from a published artifact back to the job that built it, and it is what a supply-chain
-review follows. From 2026-10-01 it resolves to a 404 for every version whose run is older
-than the retention window.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
 
-**Signature verification is unaffected.** Verifying a package never fetches the run, so
-`npm audit signatures` and every sigstore check keep working exactly as before. What breaks
-is the audit trail the pointer names.
+## Provenance
 
-`provenance` supports both **npm** and **PyPI (PEP 740)**.
+A package published with npm provenance carries a signed SLSA v1 statement whose `runDetails.metadata.invocationId` is the Actions run URL, built as `server_url` + repository + `/actions/runs/` + `run_id` + `/attempts/` + `run_attempt`. From 2026-10-01 that link resolves to a 404 for every version whose run is older than the retention window.
 
-For **npm**, it reads the packument for the version list, then the attestations endpoint for
-each version that has one, decodes the DSSE payload, takes the in-toto statement whose
-predicate type is `https://slsa.dev/provenance/v1`, and cross-references the run id and
-attempt against the archive using the same identity the archive keys on.
+**Signature verification is unaffected.** Verifying a package never fetches the run, so `npm audit signatures` and every sigstore check keep working exactly as before. What breaks is the audit trail the pointer names.
 
-For **PyPI**, it normalizes the project name per PEP 503, reads `/pypi/<project>/json`
-(skipping yanked files unless all files for a version are yanked), and queries the PEP 740
-Integrity API (`/integrity/<project>/<version>/<filename>/provenance`, preferring `.whl`
-over `.tar.gz`). It handles both `slsa.dev/provenance/v1` statements and `PyPI Publish v1`
-attestations (`https://docs.pypi.org/attestations/publish/v1`), extracting the Actions run
-URL from the Fulcio X.509 certificate extension `1.3.6.1.4.1.57264.1.21` using Node's
-built-in `X509Certificate`. Use `--ecosystem pypi` or `--pypi <url>`, or let `--ecosystem auto`
-detect PyPI from `--pypi`, a `pypi.org` registry URL, or a local `pyproject.toml` without
-`package.json`.
+`provenance` supports both **npm** (SLSA v1 and v0.2) and **PyPI (PEP 740)** (`slsa.dev/provenance/v1` and `PyPI Publish v1` Fulcio certificates via Node's built-in `X509Certificate`).
 
-Versions published before early 2024 carry `https://slsa.dev/provenance/v0.2` instead, which
-names no run URL. Those are read too, from `invocation.environment`, or from the git remote
-in `invocation.configSource.uri` plus the `<run id>-<attempt>` in `metadata.buildInvocationId`
-when the environment block is absent. They are the oldest runs a package has, so they are the
-ones the retention change reaches first. A real session
-against [`runner-drift`](https://www.npmjs.com/package/runner-drift), with
-`--retention-days 1` so its young runs fall inside the cutoff:
-
-![Checking a published package's provenance against the attic](docs/provenance.png)
-
-<details><summary>the same session as text</summary>
-
+```yaml
+      - uses: Booyaka101/actions-attic@v1
+        with:
+          mode: provenance
+          package: my-package
+          fail-on-unarchived: true
 ```
+
+<details>
+<summary><strong>How npm and PyPI (PEP 740) provenance checking works + real session</strong></summary>
+
+For **npm**, it reads the packument for the version list, then the attestations endpoint for each version that has one, decodes the DSSE payload, takes the in-toto statement whose predicate type is `https://slsa.dev/provenance/v1`, and cross-references the run id and attempt against the archive using the same identity the archive keys on.
+
+For **PyPI**, it normalizes the project name per PEP 503, reads `/pypi/<project>/json` (skipping yanked files unless all files for a version are yanked), and queries the PEP 740 Integrity API (`/integrity/<project>/<version>/<filename>/provenance`, preferring `.whl` over `.tar.gz`). It handles both `slsa.dev/provenance/v1` statements and `PyPI Publish v1` attestations (`https://docs.pypi.org/attestations/publish/v1`), extracting the Actions run URL from the Fulcio X.509 certificate extension `1.3.6.1.4.1.57264.1.21` using Node's built-in `X509Certificate`. Use `--ecosystem pypi` or `--pypi <url>`, or let `--ecosystem auto` detect PyPI from `--pypi`, a `pypi.org` registry URL, or a local `pyproject.toml` without `package.json`.
+
+Versions published before early 2024 carry `https://slsa.dev/provenance/v0.2` instead, which names no run URL. Those are read too, from `invocation.environment`, or from the git remote in `invocation.configSource.uri` plus the `<run id>-<attempt>` in `metadata.buildInvocationId` when the environment block is absent. They are the oldest runs a package has, so they are the ones the retention change reaches first. A real session against [`runner-drift`](https://www.npmjs.com/package/runner-drift), with `--retention-days 1` so its young runs fall inside the cutoff:
+
+```text
 $ npx actions-attic provenance runner-drift --repo Booyaka101/runner-drift --archive ./attic --retention-days 1 --fail-on-unarchived
 runner-drift: 6 published versions, 2 with provenance
 retention window: 1 day (--retention-days)
@@ -468,47 +537,22 @@ version  run                                     created     archived  at risk
 Every provenance-referenced run for Booyaka101/runner-drift is in the attic.
 ```
 
+The first command exited 1, the last exited 0. `--repo` names the repository whose retention setting applies, and it is optional: the archive's manifest answers it once there is an archive, and the provenance itself answers it before that. Pass it when a package's provenance names more than one repository, the one case neither can decide.
+
+`--json` prints the structured result and nothing else, `--all` lists the versions published without provenance too, `--version` checks one version, `--ecosystem <npm|pypi|auto>` selects the registry ecosystem, `--pypi <url>` sets a PyPI base URL, and `--registry` points at a mirror. `--fail-on-unarchived` exits 1 while a referenced run is unarchived and due for deletion, and refuses to run at all when there is no archive to check against, so a scheduled check that loses its token fails rather than passing on no evidence.
+
+The registry half needs no credentials, so `provenance` works without a GitHub token; it then falls back to GitHub's 90-day platform default for the retention window and says so. Versions published without provenance are counted, not listed. A run in another repository is reported as out of scope rather than as unarchived, so checking a package that publishes from a monorepo you do not archive does not produce false alarms. A version whose run predates the backfill's oldest month says that, instead of claiming the run is missing.
+
+Only the versions that advertise an attestation are fetched, which for a package with hundreds of releases is the difference between two requests and several hundred 404s. Pass `--probe-all` to ask the endpoint about every version regardless.
+
 </details>
 
-The first command exited 1, the last exited 0. `--repo` names the repository whose retention
-setting applies, and it is optional: the archive's manifest answers it once there is an
-archive, and the provenance itself answers it before that. Pass it when a package's
-provenance names more than one repository, the one case neither can decide.
+<details>
+<summary><strong>When the run is already gone (show-run)</strong></summary>
 
-`--json` prints the structured result and nothing else, `--all` lists the versions published
-without provenance too, `--version` checks one version, `--ecosystem <npm|pypi|auto>` selects
-the registry ecosystem, `--pypi <url>` sets a PyPI base URL, and `--registry` points at a mirror.
-`--fail-on-unarchived` exits 1 while a referenced run is unarchived and due for deletion, and
-refuses to run at all when there is no archive to check against, so a scheduled check that
-loses its token fails rather than passing on no evidence.
+`show-run` prints the archived record for a run id, which is the local answer once the run's own page has been deleted:
 
-The registry half needs no credentials, so `provenance` works without a GitHub token; it
-then falls back to GitHub's 90-day platform default for the retention window and says so.
-Versions published without provenance are counted, not listed. A run in another repository
-is reported as out of scope rather than as unarchived, so checking a package that publishes
-from a monorepo you do not archive does not produce false alarms. A version whose run
-predates the backfill's oldest month says that, instead of claiming the run is missing.
-
-Only the versions that advertise an attestation are fetched, which for a package with
-hundreds of releases is the difference between two requests and several hundred 404s. Pass
-`--probe-all` to ask the endpoint about every version regardless.
-
-The Action runs it on a schedule with `mode: provenance`:
-
-```yaml
-      - uses: Booyaka101/actions-attic@v1
-        with:
-          mode: provenance
-          package: my-package
-          fail-on-unarchived: true
-```
-
-### When the run is already gone
-
-`show-run` prints the archived record for a run id, which is the local answer once the run's
-own page has been deleted:
-
-```
+```text
 $ npx actions-attic show-run 34307443469 --archive ./attic
   id                 34307443469
   name               Release
@@ -533,13 +577,9 @@ $ npx actions-attic show-run 1 --archive ./attic
 run 1 is not in the archive at ./attic
 ```
 
-The second command exited 1. `--attempt` picks one of several archived attempts, defaulting
-to the highest, `--jobs` prints each archived job, runner, duration, and step timing,
-`--failed` (with `--jobs`) filters down to failed jobs and failing steps (falling back
-to all steps if a failed job has no failing steps), and `--json` prints the record
-(with `jobs` attached when `--jobs` is passed) exactly as stored.
+The second command exited 1. `--attempt` picks one of several archived attempts, defaulting to the highest, `--jobs` prints each archived job, runner, duration, and step timing, `--failed` (with `--jobs`) filters down to failed jobs and failing steps (falling back to all steps if a failed job has no failing steps), and `--json` prints the record (with `jobs` attached when `--jobs` is passed) exactly as stored.
 
-```
+```text
 $ actions-attic show-run 48225668343 --jobs --archive ./attic
   id                 48225668343
   name               ci
@@ -557,7 +597,7 @@ $ actions-attic show-run 48225668343 --jobs --archive ./attic
 
 What `provenance` hands you is a URL, not an id, so `show-run` takes either:
 
-```
+```text
 $ npx actions-attic show-run https://github.com/Booyaka101/runner-drift/actions/runs/34305025325 --archive ./attic
   id                 34305025325
   name               Release
@@ -567,15 +607,36 @@ $ npx actions-attic show-run https://github.com/Booyaka101/runner-drift/actions/
   html_url           https://github.com/Booyaka101/runner-drift/actions/runs/34305025325
 ```
 
-An `/attempts/N` suffix on the URL selects that attempt, and an explicit `--attempt` still
-wins over it.
+An `/attempts/N` suffix on the URL selects that attempt, and an explicit `--attempt` still wins over it.
 
-`path` and `display_title` are new in 1.4.0. A run record used to carry only `workflow_id`,
-which stops resolving the moment the workflow file is deleted or renamed, and never told you
-the path as it was at the time. Archives written by 1.3.0 and earlier read back with both
-fields `null`; nothing needs to be rewalked.
+`path` and `display_title` are new in 1.4.0. A run record used to carry only `workflow_id`, which stops resolving the moment the workflow file is deleted or renamed, and never told you the path as it was at the time. Archives written by 1.3.0 and earlier read back with both fields `null`; nothing needs to be rewalked.
 
-## Configuration
+</details>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
+
+## Telemetry
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/metrics-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/metrics-light.svg" />
+  <img alt="Measured API request usage across verified README captures" src=".github/assets/metrics-dark.svg" width="100%" />
+</picture>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/divider-dark.svg" />
+  <source media="(prefers-color-scheme: light)" srcset=".github/assets/divider-light.svg" />
+  <img alt="" src=".github/assets/divider-dark.svg" width="100%" />
+</picture>
+
+## Reference
+
+<details>
+<summary><strong>Action inputs and outputs</strong></summary>
 
 | Input | Default | Notes |
 | --- | --- | --- |
@@ -599,7 +660,10 @@ fields `null`; nothing needs to be rewalked.
 
 Outputs: `runs-added`, `checks-added`, `statuses-added`, `jobs-added`, `committed`, `commit-sha`, `backfill-frontier`, `backfill-complete`, `requests-used`, `branch`. Preflight sets `retention-days`, `retention-source`, `unarchived-total` and `preflight-json`. Provenance sets the same three, with `unarchived-total` counting referenced runs due for deletion, plus `provenance-json`.
 
-## How it stays inside the rate limit
+</details>
+
+<details>
+<summary><strong>How it stays inside the rate limit</strong></summary>
 
 `GET /actions/runs` returns at most 1,000 results per search when filtered by `created`, so the backfill windows by month and halves any window that reports 1,000 or more, recursively. `created` accepts full instants, not just dates, so the halving carries on below a day when it has to: a repository doing 12,000 runs in a day is walked as sub-day windows rather than truncated at 1,000. Every response's `x-ratelimit-remaining` and `x-ratelimit-reset` are read, and the walk stops cleanly at `max-requests` or when the live limit gets close.
 
@@ -611,7 +675,10 @@ Progress is checkpointed at three levels, so no work is ever repeated and none i
 
 A secondary rate limit with a long `retry-after` checkpoints and exits 0 rather than failing the job. A short one is waited out.
 
-## Reading the archive
+</details>
+
+<details>
+<summary><strong>Reading the archive (pull, git, SQLite)</strong></summary>
 
 ```bash
 npx actions-attic pull myorg/myrepo --archive ./attic
@@ -619,16 +686,14 @@ npx actions-attic build --archive ./attic          # -> ./attic/attic.db
 npx actions-attic flake build-linux --since 2025-09 --archive ./attic
 ```
 
-`pull` reads the ref over the API, so there is no refspec to remember and git does not have to be
-involved. If you would rather use git:
+`pull` reads the ref over the API, so there is no refspec to remember and git does not have to be involved. If you would rather use git:
 
 ```bash
 git fetch origin 'refs/attic/*:refs/attic/*'
 git restore --source refs/attic/archive --worktree -- .   # or: git cat-file -p refs/attic/archive
 ```
 
-Each run also prints a `github.com/<owner>/<repo>/tree/<sha>` link, and sets it as the `archive-url`
-output, so the archive is still one click away in the browser.
+Each run also prints a `github.com/<owner>/<repo>/tree/<sha>` link, and sets it as the `archive-url` output, so the archive is still one click away in the browser.
 
 `build` produces a SQLite database (`runs`, `checks`, `statuses`, `jobs`, `steps`, `meta`) using Node's built-in `node:sqlite`, indexed on name, conclusion, created_at, head_sha and run_id. Archives without `jobs/` leave `jobs` and `steps` empty without failing. Query it with anything that speaks SQLite:
 
@@ -645,35 +710,36 @@ GROUP BY j.name, s.name ORDER BY failures DESC;
 
 The JSONL is plain text, so `grep`, `jq` and `git log` work on it directly. That is the point: the archive outlives this tool.
 
-## Limitations
+</details>
+
+<details>
+<summary><strong>Limitations</strong></summary>
 
 - **Single repository per archive.** No org-wide rollup.
 - **No log text.** Job logs are a much larger retention problem and are out of scope; this archives run, check, status, job, and step metadata.
 - **Job backfill is opt-in.** `--with-jobs` (`with-jobs: true`) defaults to off because fetching jobs adds `1+` API call per run attempt. To backfill jobs onto an existing archive whose runs were already captured without `--with-jobs`, run `backfill --with-jobs`.
 - **No artifacts.**
-- `provenance` reads npm and PyPI (PEP 740). Other registries publish attestations in their own shapes, and only the
-  GitHub Actions build type is parsed (SLSA v1 and v0.2 on npm; `PyPI Publish v1` Fulcio certificates and SLSA v1 on PyPI), so a
-  package built anywhere else reports its provenance as unreadable rather than guessing.
+- `provenance` reads npm and PyPI (PEP 740). Other registries publish attestations in their own shapes, and only the GitHub Actions build type is parsed (SLSA v1 and v0.2 on npm; `PyPI Publish v1` Fulcio certificates and SLSA v1 on PyPI), so a package built anywhere else reports its provenance as unreadable rather than guessing.
 - The 1,000-result search cap is worked around by halving the window, down to the second if a day needs it. Only more than 1,000 runs inside a single second is beyond reach; that warns and takes the 1,000 it can get.
 - The same goes for preflight's run count and GitHub's 2,500 cap on `total_count`. More than 2,500 runs inside a single second count as 2,500, with a warning that the number is a lower bound.
 - Default preflight can miss unarchived runs when previously deleted runs offset them in the totals. Counting month by month reduces that risk but can still miss equal-count gaps within the same month. Use `--verify-runs` (Action: `verify-runs: true`) to compare run IDs instead.
 - Statuses need pull access. If the token cannot read them the run warns once and carries on with runs and checks.
-- A version whose publish date the registry does not report counts as due for deletion. The
-  report says so on the row. Guessing the other way would mark an unknown run safe.
+- A version whose publish date the registry does not report counts as due for deletion. The report says so on the row. Guessing the other way would mark an unknown run safe.
 - The backfill only reaches as far back as GitHub still has data. Run it **before** 1 October 2026 and you keep what would otherwise be deleted; run it after and you get whatever survived your retention setting.
 - Data added to the archive is never removed by this tool. Deleting the branch deletes the archive.
-- One writer at a time. Two jobs committing the same archive race on the ref; the loser reloads and
-  retries once, then fails loudly. Keep the `concurrency:` block from
-  [`examples/attic.yml`](examples/attic.yml) if you also trigger the workflow by hand.
-- The archive ref is not browsable at a path like `/tree/refs/attic/archive`, because GitHub's file
-  browser only resolves branches, tags and commit SHAs. Use the `archive-url` output, or set
-  `ref: actions-attic` to get the old branch behaviour back.
+- One writer at a time. Two jobs committing the same archive race on the ref; the loser reloads and retries once, then fails loudly. Keep the `concurrency:` block from [`examples/attic.yml`](examples/attic.yml) if you also trigger the workflow by hand.
+- The archive ref is not browsable at a path like `/tree/refs/attic/archive`, because GitHub's file browser only resolves branches, tags and commit SHAs. Use the `archive-url` output, or set `ref: actions-attic` to get the old branch behaviour back.
 
-## Requirements
+</details>
+
+<details>
+<summary><strong>Requirements, development, and support</strong></summary>
+
+### Requirements
 
 Node 22.5 or newer (for `node:sqlite`). One runtime dependency, `@actions/core`, used only by the Action.
 
-## Development
+### Development
 
 ```bash
 npm install
@@ -681,23 +747,19 @@ npm test          # builds, then runs node --test test/*.test.mjs
 npm run build     # tsc -> lib/, esbuild -> dist/index.cjs
 ```
 
-Fixtures under `test/fixtures/` are test-only. The archive fixture is regenerated with
-`node test/fixtures/generate.mjs`, and it is deliberately still `schemaVersion: 1`, because that is
-what proves a 1.3.0 archive still reads. The recorded registry responses come from
-`node test/fixtures/record-registry.mjs`, so the provenance tests never touch the network.
+Fixtures under `test/fixtures/` are test-only. The archive fixture is regenerated with `node test/fixtures/generate.mjs`, and it is deliberately still `schemaVersion: 1`, because that is what proves a 1.3.0 archive still reads. The recorded registry responses come from `node test/fixtures/record-registry.mjs`, so the provenance tests never touch the network.
 
-The screenshots in `docs/` are rendered from the verbatim session captures in `docs/sessions/`:
-`node scripts/screenshots.mjs`, against a Chrome started with `--remote-debugging-port=9222`.
-Nothing in those captures is edited by hand; to refresh them, re-run the commands shown at the
-top of each file.
+The screenshots in `docs/` are rendered from the verbatim session captures in `docs/sessions/`: `node scripts/screenshots.mjs`, against a Chrome started with `--remote-debugging-port=9222`. Nothing in those captures is edited by hand; to refresh them, re-run the commands shown at the top of each file.
 
-## Support
+### Support
 
 If `actions-attic` saves your team from losing CI history, consider [sponsoring development on GitHub Sponsors](https://github.com/sponsors/Booyaka101).
 
-## First distribution step
+### First distribution step
 
 Post in [community discussion #138249](https://github.com/orgs/community/discussions/138249), the two-year-old thread where people have been asking GitHub for exactly this, still labelled "In Backlog". That is where the audience already is, and the October 1 date makes it timely.
+
+</details>
 
 ## License
 
