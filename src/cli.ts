@@ -1,11 +1,20 @@
 /** actions-attic command line: archive, index and read a repository's Actions history. */
 
 import { execFileSync } from 'node:child_process';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { Api, BudgetExhausted, HttpError, NetworkError, runReport } from './api.js';
 import { Archive, type JobRecord, type RunRecord } from './archive.js';
-import { FsBackend, RefBackend, normalizeRef } from './backend.js';
+import {
+  DEFAULT_ATTESTATION_LOG_PATH,
+  DEFAULT_ATTESTATION_PATH,
+  type DsseEnvelope,
+  generateAttestationKeyPair,
+  verifyAnchorLog,
+  verifySnapshotAttestation,
+} from './attestation.js';
+import { FsBackend, RefBackend, gitBlobSha, normalizeRef } from './backend.js';
 import {
   computeFlake,
   computeJobFlake,
@@ -35,8 +44,8 @@ const HELP = `actions-attic ${pkg.version}
 
 Keep a permanent archive of a repository's GitHub Actions history.
 
-  GitHub starts applying the Actions retention setting to checks, workflow runs and
-  statuses on 2026-10-01. Public repositories cap out at 90 days. Archive first.
+  GitHub has enforced the Actions retention setting on checks, workflow runs and
+  statuses since 2026-10-01. Public repositories cap out at 90 days.
 
 USAGE
   actions-attic <command> [options]
@@ -53,6 +62,8 @@ COMMANDS
   flake <workflow>           Flake rate for one workflow
   stats                      What the archive currently holds
   runs                       List archived runs as JSON lines
+  keygen                     Generate an Ed25519 key pair for DSSE archive attestations
+  verify                     Verify a local archive against its DSSE attestation offline
 
 ARCHIVE OPTIONS
   --archive <dir>            Archive directory (default: ./attic)
@@ -101,6 +112,15 @@ READ OPTIONS
   --out <file>               Database path for \`build\` (default: <archive>/attic.db)
   --json                     Machine-readable output
 
+ATTESTATION OPTIONS (keygen, verify)
+  --out-dir <dir>            Directory to write attic-attestation.key and attic-attestation.pub
+  --force                    Overwrite existing key files with \`keygen\`
+  --public-key <file>        Ed25519 public key PEM file for \`verify\`
+  --key-id <id>              Require a matching DSSE keyid during \`verify\`
+  --repository <owner/repo>  Require a matching repository in the attestation predicate
+  --attestation <path>       Relative attestation path inside archive (default: ${DEFAULT_ATTESTATION_PATH})
+  --history                  Also verify every anchor in ${DEFAULT_ATTESTATION_LOG_PATH}
+
 EXAMPLES
   actions-attic sync cli/cli --archive ./attic --months 14
   actions-attic preflight myorg/myrepo --fail-on-unarchived
@@ -110,6 +130,8 @@ EXAMPLES
   actions-attic build --archive ./attic
   actions-attic flake build-linux --since 2025-09 --archive ./attic
   actions-attic stats --archive ./attic
+  actions-attic keygen --out-dir ./keys
+  actions-attic verify --archive ./attic --public-key ./keys/attic-attestation.pub --history
 
 Full docs: https://github.com/Booyaka101/actions-attic
 `;
@@ -120,7 +142,8 @@ interface Args {
   flags: Map<string, string | boolean>;
 }
 
-const BOOLEAN_FLAGS = new Set(['with-jobs', 'jobs', 'by-job', 'failed', 'by-step']);
+const BOOLEAN_FLAGS = new Set(['with-jobs', 'jobs', 'by-job', 'failed', 'by-step', 'history', 'force']);
+const VERIFY_EXCLUDE_PATHS = ['attestations/', 'attic.db', 'attic.db-wal', 'attic.db-shm'];
 
 export function parseArgs(argv: string[]): Args {
   const positional: string[] = [];
@@ -251,7 +274,7 @@ function requireRepo(args: Args): { owner: string; repo: string } {
   return asUsage(() => parseRepo(value));
 }
 
-async function openArchive(dir: string, repo = 'unknown/unknown'): Promise<{ archive: Archive; dir: string }> {
+async function openArchive(dir: string, repo = 'unknown/unknown'): Promise<{ archive: Archive; backend: FsBackend; dir: string }> {
   const backend = await FsBackend.open(dir);
   if (backend.paths().length === 0) {
     throw new UsageError(
@@ -259,7 +282,7 @@ async function openArchive(dir: string, repo = 'unknown/unknown'): Promise<{ arc
         `first, or \`actions-attic pull <owner/repo> --archive ${display(dir)}\` to fetch an existing one.`,
     );
   }
-  return { archive: await Archive.open(backend, repo), dir };
+  return { archive: await Archive.open(backend, repo), backend, dir };
 }
 
 async function cmdSync(args: Args, mode: Mode): Promise<number> {
@@ -745,17 +768,40 @@ function score(name: string, needle: string): number {
   return needle.split(/\s+/).some((word) => word.length > 2 && lower.includes(word)) ? 1 : 0;
 }
 
+async function readAttestationSummary(backend: FsBackend): Promise<{
+  status: 'anchored' | 'unsigned' | 'unreadable';
+  keyId: string | null;
+  anchors: number;
+}> {
+  const raw = await backend.read(DEFAULT_ATTESTATION_PATH);
+  if (raw === null) return { status: 'unsigned', keyId: null, anchors: 0 };
+  let keyId: string | null = null;
+  try {
+    const parsed = JSON.parse(raw) as Partial<DsseEnvelope>;
+    const first = Array.isArray(parsed.signatures) ? parsed.signatures[0] : undefined;
+    if (first && typeof first.keyid === 'string') keyId = first.keyid;
+  } catch {
+    return { status: 'unreadable', keyId: null, anchors: 0 };
+  }
+  const logRaw = await backend.read(DEFAULT_ATTESTATION_LOG_PATH);
+  const anchors = logRaw ? logRaw.split(/\r?\n/).filter((line) => line.trim().length > 0).length : 0;
+  return { status: 'anchored', keyId, anchors };
+}
+
 async function cmdStats(args: Args): Promise<number> {
   const dir = resolve(str(args, 'archive', 'attic'));
-  const { archive } = await openArchive(dir);
+  const { archive, backend } = await openArchive(dir);
   const m = archive.manifest;
   // Reading a directory is free, so always report what is really on disk rather
   // than trusting the manifest's running total.
   const actual = await archive.recount();
   const steps = await archive.countSteps();
+  const attestation = await readAttestationSummary(backend);
 
   if (args.flags.get('json') === true) {
-    process.stdout.write(`${JSON.stringify({ ...m, archive: dir, actualCounts: { ...actual, steps } }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ ...m, archive: dir, actualCounts: { ...actual, steps }, attestation }, null, 2)}\n`,
+    );
     return 0;
   }
 
@@ -764,6 +810,15 @@ async function cmdStats(args: Args): Promise<number> {
     : m.backfillFrontier
       ? `resuming before ${m.backfillFrontier}`
       : 'not started';
+  const shortKey = attestation.keyId ? attestation.keyId.slice(0, 19) : 'unknown';
+  const attLabel =
+    attestation.status === 'unsigned'
+      ? 'unsigned'
+      : attestation.status === 'unreadable'
+        ? `unreadable (${DEFAULT_ATTESTATION_PATH})`
+        : attestation.anchors > 0
+          ? `anchored (${shortKey}..., ${plural(attestation.anchors, 'anchor')})`
+          : `anchored (${shortKey}...)`;
   const rows: [string, string][] = [
     ['repository', m.repo],
     ['archive', display(dir)],
@@ -775,10 +830,183 @@ async function cmdStats(args: Args): Promise<number> {
     ['steps', steps.toLocaleString('en-US')],
     ['highest run id', m.highestRunId === null ? '-' : String(m.highestRunId)],
     ['backfill', backfill],
+    ['attestation', attLabel],
     ['last change', m.lastRun ?? '-'],
     ['schema', `v${m.schemaVersion}`],
   ];
   process.stdout.write(`${table(rows)}\n`);
+  return 0;
+}
+
+async function cmdKeygen(args: Args): Promise<number> {
+  const outDirRaw = args.flags.get('out-dir');
+  if (outDirRaw !== undefined && typeof outDirRaw !== 'string') {
+    throw new UsageError('--out-dir needs a directory path');
+  }
+  const force = boolFlag(args, 'force');
+  const kp = generateAttestationKeyPair();
+
+  if (typeof outDirRaw === 'string') {
+    const outDir = resolve(outDirRaw);
+    const privPath = join(outDir, 'attic-attestation.key');
+    const pubPath = join(outDir, 'attic-attestation.pub');
+    if (!force) {
+      for (const candidate of [privPath, pubPath]) {
+        try {
+          await readFile(candidate);
+          throw new UsageError(`${display(candidate)} already exists; pass --force to overwrite`);
+        } catch (err) {
+          if (err instanceof UsageError) throw err;
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      }
+    }
+    await mkdir(outDir, { recursive: true });
+    await writeFile(privPath, kp.privateKeyPem, { encoding: 'utf8', mode: 0o600 });
+    await writeFile(pubPath, kp.publicKeyPem, { encoding: 'utf8', mode: 0o644 });
+    if (args.flags.get('json') === true) {
+      process.stdout.write(
+        `${JSON.stringify({ keyId: kp.keyId, privateKeyPath: privPath, publicKeyPath: pubPath }, null, 2)}\n`,
+      );
+      return 0;
+    }
+    process.stdout.write(
+      `generated Ed25519 attestation key pair\n` +
+        `  key id       ${kp.keyId}\n` +
+        `  private key  ${display(privPath)} (store as secret attestation-key)\n` +
+        `  public key   ${display(pubPath)} (pass to verify --public-key)\n`,
+    );
+    return 0;
+  }
+
+  if (args.flags.get('json') === true) {
+    process.stdout.write(`${JSON.stringify(kp, null, 2)}\n`);
+    return 0;
+  }
+  process.stdout.write(`${kp.privateKeyPem}${kp.publicKeyPem}# keyId: ${kp.keyId}\n`);
+  return 0;
+}
+
+async function cmdVerify(args: Args): Promise<number> {
+  const pubKeyArg = args.flags.get('public-key');
+  if (typeof pubKeyArg !== 'string' || !pubKeyArg.trim()) {
+    throw new UsageError('verify needs --public-key <file>, e.g. `actions-attic verify --archive ./attic --public-key attic-attestation.pub`');
+  }
+  const dir = resolve(str(args, 'archive', 'attic'));
+  const attPath = str(args, 'attestation', DEFAULT_ATTESTATION_PATH)
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '');
+  const expectedKeyId = args.flags.get('key-id') === undefined ? undefined : str(args, 'key-id', '');
+  const expectedRepository = args.flags.get('repository') === undefined ? undefined : str(args, 'repository', '');
+  const expectedRef = args.flags.get('ref') === undefined ? undefined : asUsage(() => normalizeRef(str(args, 'ref', '')));
+  const checkHistory = boolFlag(args, 'history');
+
+  const publicKeyPem = await readFile(resolve(pubKeyArg), 'utf8');
+  const backend = await FsBackend.open(dir);
+  if (backend.paths().length === 0) {
+    throw new UsageError(`no archive found in ${display(dir)}`);
+  }
+
+  const rawEnv = await backend.read(attPath);
+  const emit = (payload: Record<string, unknown>, text: string) => {
+    if (args.flags.get('json') === true) process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    else process.stdout.write(`${text}\n`);
+  };
+
+  if (rawEnv === null) {
+    const reason = `attestation not found at ${attPath}`;
+    emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+    return 1;
+  }
+
+  let envelope: unknown;
+  try {
+    envelope = JSON.parse(rawEnv);
+  } catch {
+    const reason = `attestation at ${attPath} is not valid JSON`;
+    emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+    return 1;
+  }
+
+  const excludePaths = attPath.startsWith('attestations/')
+    ? VERIFY_EXCLUDE_PATHS
+    : [...VERIFY_EXCLUDE_PATHS, attPath];
+  const treeEntries: [string, string][] = [];
+  for (const relPath of backend.paths()) {
+    if (excludePaths.some((rule) => (rule.endsWith('/') ? relPath.startsWith(rule) : relPath === rule))) {
+      continue;
+    }
+    const content = await backend.read(relPath);
+    if (content !== null) treeEntries.push([relPath, gitBlobSha(content)]);
+  }
+
+  const res = verifySnapshotAttestation(envelope, publicKeyPem, {
+    expectedRepository,
+    expectedRef,
+    expectedKeyId,
+    treeEntries,
+    excludePaths,
+  });
+
+  if (!res.valid || !res.statement) {
+    const reason = res.reason ?? 'verification failed';
+    emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+    return 1;
+  }
+
+  let historyResult: { count: number; keyIds: string[] } | undefined;
+  if (checkHistory) {
+    const logRaw = await backend.read(DEFAULT_ATTESTATION_LOG_PATH);
+    if (logRaw === null) {
+      const reason = `anchor log not found at ${DEFAULT_ATTESTATION_LOG_PATH}`;
+      emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+      return 1;
+    }
+    const logRes = verifyAnchorLog(logRaw, publicKeyPem, {
+      expectedRepository,
+      expectedRef,
+      expectedKeyId,
+    });
+    if (!logRes.valid) {
+      const reason = logRes.reason ?? 'anchor log verification failed';
+      emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+      return 1;
+    }
+    const pred = res.statement.predicate;
+    if (logRes.latestCommitSha !== pred.commitSha || logRes.latestSnapshotDigest !== pred.snapshotDigest) {
+      const reason =
+        `anchor log tail (${logRes.latestCommitSha}) does not match ${attPath} (${pred.commitSha})`;
+      emit({ valid: false, reason, archive: dir, attestationPath: attPath }, `INVALID: ${reason}`);
+      return 1;
+    }
+    historyResult = { count: logRes.count, keyIds: logRes.keyIds };
+  }
+
+  const pred = res.statement.predicate;
+  const payload = {
+    valid: true,
+    archive: dir,
+    attestationPath: attPath,
+    keyId: res.keyId,
+    repository: pred.repository,
+    ref: pred.ref,
+    commitSha: pred.commitSha,
+    treeSha: pred.treeSha,
+    snapshotDigest: pred.snapshotDigest,
+    entryCount: pred.entryCount,
+    anchoredAt: pred.anchoredAt,
+    ...(historyResult ? { history: historyResult } : {}),
+  };
+  const lines = [
+    `VALID: ${pred.repository}@${pred.ref}`,
+    `  key id    ${res.keyId}`,
+    `  commit    ${pred.commitSha}`,
+    `  digest    sha256:${pred.snapshotDigest} (${plural(pred.entryCount, 'entry', 'entries')})`,
+    `  anchored  ${pred.anchoredAt}`,
+    ...(historyResult ? [`  history   ${plural(historyResult.count, 'anchor')} verified`] : []),
+  ];
+  emit(payload, lines.join('\n'));
   return 0;
 }
 
@@ -851,6 +1079,10 @@ export async function main(argv: string[]): Promise<number> {
       return cmdStats(args);
     case 'runs':
       return cmdRuns(args);
+    case 'keygen':
+      return cmdKeygen(args);
+    case 'verify':
+      return cmdVerify(args);
     default:
       throw new UsageError(`unknown command "${args.command}". Run \`actions-attic --help\`.`);
   }

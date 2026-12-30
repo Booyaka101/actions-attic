@@ -21915,7 +21915,7 @@ function verdict(result, nextCommand) {
   if (result.unarchivedAtRisk > 0) {
     const count = result.unarchivedAtRisk;
     lines.push(
-      `${plural2(count, "provenance-referenced run")} ${agree(count, "is", "are")} not in the attic and will be deleted on ${result.deletionDate}.`,
+      `${plural2(count, "provenance-referenced run")} ${agree(count, "is", "are")} not in the attic and ${agree(count, "is", "are")} past the retention cutoff (enforced since ${result.deletionDate}).`,
       `Run: ${nextCommand}`
     );
   } else if (result.counts.archived > 0 && result.unarchivedLater === 0) {
@@ -22408,7 +22408,7 @@ async function provenanceRun(api, backend, owner, repo) {
   await writeProvenanceSummary(result, api.requests, next);
   if (failOn && result.unarchivedAtRisk > 0) {
     setFailed(
-      `${result.unarchivedAtRisk.toLocaleString("en-US")} provenance-referenced run${result.unarchivedAtRisk === 1 ? " is" : "s are"} not archived and will be deleted on ${result.deletionDate}. Run ${next}.`
+      `${result.unarchivedAtRisk.toLocaleString("en-US")} provenance-referenced run${result.unarchivedAtRisk === 1 ? " is" : "s are"} not archived and ${result.unarchivedAtRisk === 1 ? "is" : "are"} past the retention cutoff (enforced since ${result.deletionDate}). Run ${next}.`
     );
   }
 }

@@ -315,7 +315,7 @@ async function provenanceRun(api: Api, backend: RefBackend, owner: string, repo:
     core.setFailed(
       `${result.unarchivedAtRisk.toLocaleString('en-US')} provenance-referenced run${
         result.unarchivedAtRisk === 1 ? ' is' : 's are'
-      } not archived and will be deleted on ${result.deletionDate}. Run ${next}.`,
+      } not archived and ${result.unarchivedAtRisk === 1 ? 'is' : 'are'} past the retention cutoff (enforced since ${result.deletionDate}). Run ${next}.`,
     );
   }
 }

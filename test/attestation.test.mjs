@@ -13,6 +13,7 @@ import {
   ed25519KeyId,
   generateAttestationKeyPair,
   signDsseEnvelope,
+  verifyAnchorLog,
   verifyDsseEnvelope,
   verifySnapshotAttestation,
 } from '../lib/attestation.js';
@@ -274,4 +275,40 @@ test('RefBackend rejects invalid attestation keys before issuing API requests', 
     }),
   );
   assert.equal(api.requests, 0, 'failed fast before any GitHub API call');
+});
+
+test('verifyAnchorLog validates full anchor history and rejects tampering or replays', async () => {
+  const kp = generateAttestationKeyPair();
+  const git = makeGitServer();
+  const backend = await RefBackend.open(apiFor(git.fetchImpl), 'acme', 'widget', 'refs/attic/archive', {
+    attestation: { privateKey: kp.privateKeyPem, keyId: kp.keyId, now: () => new Date('2026-12-30T12:00:00Z') },
+  });
+
+  backend.write('manifest.json', '{"schemaVersion":3}\n');
+  backend.write('runs/2026-12.jsonl', '{"id":1}\n');
+  await backend.commit('first');
+
+  backend.write('runs/2026-12.jsonl', '{"id":1}\n{"id":2}\n');
+  await backend.commit('second');
+
+  const logRaw = await backend.read(DEFAULT_ATTESTATION_LOG_PATH);
+  assert.ok(logRaw);
+  const ok = verifyAnchorLog(logRaw, kp.publicKeyPem, {
+    expectedRepository: 'acme/widget',
+    expectedRef: 'refs/attic/archive',
+    expectedKeyId: kp.keyId,
+  });
+  assert.equal(ok.valid, true);
+  assert.equal(ok.count, 2);
+  assert.deepEqual(ok.keyIds, [kp.keyId]);
+
+  const lines = logRaw.trim().split('\n');
+  const dup = verifyAnchorLog(`${lines[0]}\n${lines[0]}\n`, kp.publicKeyPem);
+  assert.equal(dup.valid, false);
+  assert.match(dup.reason, /repeats commitSha/);
+
+  const wrongRepo = verifyAnchorLog(logRaw, kp.publicKeyPem, { expectedRepository: 'other/repo' });
+  assert.equal(wrongRepo.valid, false);
+  assert.match(wrongRepo.reason, /line 1 failed verification/);
+  assert.equal(verifyAnchorLog('', kp.publicKeyPem).valid, false);
 });

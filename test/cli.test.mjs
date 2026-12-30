@@ -650,3 +650,78 @@ test('preflight --with-jobs reports job request estimate and appends --with-jobs
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('keygen and verify complete the offline DSSE attestation loop (and ignore local attic.db)', async () => {
+  const { mkdir, readFile, writeFile } = await import('node:fs/promises');
+  const { join } = await import('node:path');
+  const { computeSnapshotDigest, createSnapshotStatement, signDsseEnvelope, DSSE_IN_TOTO_PAYLOAD_TYPE, DEFAULT_ATTESTATION_PATH, DEFAULT_ATTESTATION_LOG_PATH } = await import('../lib/attestation.js');
+  const { gitBlobSha } = await import('../lib/backend.js');
+  const { emptyManifest } = await import('../lib/archive.js');
+
+  const dir = await mkdtemp(join(tmpdir(), 'attic-cli-verify-'));
+  const keysDir = join(dir, 'keys');
+  const archiveDir = join(dir, 'attic');
+  try {
+    const gen = await attic(['keygen', '--out-dir', keysDir, '--json']);
+    assert.equal(gen.code, 0, gen.stderr);
+    const keyInfo = JSON.parse(gen.stdout);
+    assert.match(keyInfo.keyId, /^sha256:[0-9a-f]{64}$/);
+
+    // Refuses overwrite without --force
+    const regenFail = await attic(['keygen', '--out-dir', keysDir]);
+    assert.equal(regenFail.code, 2);
+
+    const privPem = await readFile(keyInfo.privateKeyPath, 'utf8');
+    await mkdir(join(archiveDir, 'runs'), { recursive: true });
+    await mkdir(join(archiveDir, 'attestations'), { recursive: true });
+
+    const manifestTxt = `${JSON.stringify(emptyManifest('acme/widget'), null, 2)}\n`;
+    const runsTxt = '{"id":1}\n';
+    await writeFile(join(archiveDir, 'manifest.json'), manifestTxt, 'utf8');
+    await writeFile(join(archiveDir, 'runs', '2026-12.jsonl'), runsTxt, 'utf8');
+
+    const entries = [
+      ['manifest.json', gitBlobSha(manifestTxt)],
+      ['runs/2026-12.jsonl', gitBlobSha(runsTxt)],
+    ];
+    const { digest, entryCount } = computeSnapshotDigest(entries);
+    const stmt = createSnapshotStatement({
+      repository: 'acme/widget',
+      ref: 'refs/attic/archive',
+      commitSha: '1'.repeat(40),
+      treeSha: '2'.repeat(40),
+      parentCommitSha: null,
+      snapshotDigest: digest,
+      entryCount,
+      message: 'attic: test',
+      anchoredAt: '2026-12-30T15:00:00Z',
+      changed: [],
+    });
+    const env = signDsseEnvelope(DSSE_IN_TOTO_PAYLOAD_TYPE, JSON.stringify(stmt), privPem, keyInfo.keyId);
+    await writeFile(join(archiveDir, DEFAULT_ATTESTATION_PATH), `${JSON.stringify(env, null, 2)}\n`, 'utf8');
+    await writeFile(join(archiveDir, DEFAULT_ATTESTATION_LOG_PATH), `${JSON.stringify(env)}\n`, 'utf8');
+
+    // Local SQLite index file must not break offline verification
+    await writeFile(join(archiveDir, 'attic.db'), 'sqlite-placeholder', 'utf8');
+
+    const ok = await attic(['verify', '--archive', archiveDir, '--public-key', keyInfo.publicKeyPath, '--history', '--repository', 'acme/widget', '--json']);
+    assert.equal(ok.code, 0, ok.stderr || ok.stdout);
+    const okJson = JSON.parse(ok.stdout);
+    assert.equal(okJson.valid, true);
+    assert.equal(okJson.history.count, 1);
+
+    const stats = await attic(['stats', '--archive', archiveDir, '--json']);
+    assert.equal(stats.code, 0, stats.stderr);
+    const statsJson = JSON.parse(stats.stdout);
+    assert.equal(statsJson.attestation.status, 'anchored');
+    assert.equal(statsJson.attestation.anchors, 1);
+
+    // Tampering a run file must fail verify with exit code 1
+    await writeFile(join(archiveDir, 'runs', '2026-12.jsonl'), '{"id":999}\n', 'utf8');
+    const bad = await attic(['verify', '--archive', archiveDir, '--public-key', keyInfo.publicKeyPath]);
+    assert.equal(bad.code, 1);
+    assert.match(bad.stdout, /^INVALID: archive snapshot digest mismatch/m);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -1129,7 +1129,7 @@ export function verdict(result: ProvenanceResult, nextCommand: string): string[]
     const count = result.unarchivedAtRisk;
     lines.push(
       `${plural(count, 'provenance-referenced run')} ${agree(count, 'is', 'are')} not in the attic and ` +
-        `will be deleted on ${result.deletionDate}.`,
+        `${agree(count, 'is', 'are')} past the retention cutoff (enforced since ${result.deletionDate}).`,
       `Run: ${nextCommand}`,
     );
   } else if (result.counts.archived > 0 && result.unarchivedLater === 0) {
