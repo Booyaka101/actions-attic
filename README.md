@@ -21,11 +21,11 @@
     </picture>
   </a>
   &nbsp;
-  <a href="https://github.com/Booyaka101/actions-attic/releases/tag/v1.8.1">
+  <a href="https://github.com/Booyaka101/actions-attic/releases/tag/v1.9.0">
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset=".github/assets/btn-3-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset=".github/assets/btn-3-light.svg" />
-      <img alt="Release v1.8.1" src=".github/assets/btn-3-dark.svg" height="34" />
+      <img alt="Release v1.9.0" src=".github/assets/btn-3-dark.svg" height="34" />
     </picture>
   </a>
 </p>
