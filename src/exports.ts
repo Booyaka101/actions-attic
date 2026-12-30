@@ -16,6 +16,7 @@ export {
   ed25519KeyId,
   generateAttestationKeyPair,
   signDsseEnvelope,
+  verifyAnchorLog,
   verifyDsseEnvelope,
   verifySnapshotAttestation,
 } from './attestation.js';
@@ -29,6 +30,7 @@ export type {
   InTotoSubject,
   KeyInput,
   SnapshotChangedEntry,
+  VerifyAnchorLogResult,
   VerifyDsseOptions,
   VerifyDsseResult,
   VerifySnapshotAttestationOptions,

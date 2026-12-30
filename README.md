@@ -166,9 +166,18 @@ actions-attic provenance <package>       which npm or PyPI versions point proven
 actions-attic show-run <id> [--jobs]     print the archived record (and jobs/steps, or --failed only)
 actions-attic build                      build a SQLite index over the archive
 actions-attic flake <workflow>           flake rate per workflow, --by-job, or --by-step (with p50/p95)
-actions-attic stats                      what the archive currently holds
+actions-attic stats                      what the archive currently holds (incl. attestation status)
 actions-attic runs                       archived runs as JSON lines
+actions-attic keygen                     generate an Ed25519 key pair for DSSE attestations
+actions-attic verify                     verify a local archive against its DSSE attestation offline
 ```
+
+```text
+actions-attic keygen --out-dir ./keys
+actions-attic verify --archive ./attic --public-key ./keys/attic-attestation.pub --history
+```
+
+`keygen` generates an Ed25519 key pair (`attic-attestation.key` for the `attestation-key` Action secret and `attic-attestation.pub` for verification). `verify` runs completely offline against a pulled or local archive, recomputes the canonical SHA-256 snapshot digest (ignoring `attestations/` and local SQLite `attic.db*` index files), checks the DSSE/Ed25519 signature, and with `--history` verifies every anchor in `attestations/anchors.jsonl` and confirms the tail matches `attestations/latest.dsse.json`.
 
 The CLI writes to a directory instead of a ref, so you can archive from your laptop, and `pull` brings an archive the Action wrote back down to read locally. It takes the token from `--token`, `GITHUB_TOKEN`, `GH_TOKEN`, or `gh auth token`.
 

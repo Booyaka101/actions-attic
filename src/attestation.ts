@@ -123,6 +123,16 @@ export interface VerifySnapshotAttestationResult {
   statement?: InTotoStatement<AtticSnapshotPredicate>;
 }
 
+export interface VerifyAnchorLogResult {
+  valid: boolean;
+  reason?: string;
+  count: number;
+  keyIds: string[];
+  latestCommitSha?: string;
+  latestSnapshotDigest?: string;
+  anchors: InTotoStatement<AtticSnapshotPredicate>[];
+}
+
 function isKeyObject(input: KeyInput): input is KeyObject {
   return typeof input !== 'string' && !Buffer.isBuffer(input);
 }
@@ -449,5 +459,74 @@ export function verifySnapshotAttestation(
     valid: true,
     keyId: dsse.keyId,
     statement: stmt as unknown as InTotoStatement<AtticSnapshotPredicate>,
+  };
+}
+
+/**
+ * Verify every DSSE anchor line in `attestations/anchors.jsonl` offline.
+ * Rejects malformed lines, invalid signatures, scope mismatches, and duplicate commit SHAs.
+ */
+export function verifyAnchorLog(
+  jsonl: string,
+  publicKey: KeyInput,
+  opts: Omit<VerifySnapshotAttestationOptions, 'expectedCommitSha' | 'expectedTreeSha' | 'expectedSnapshotDigest' | 'treeEntries'> = {},
+): VerifyAnchorLogResult {
+  const lines = jsonl.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length === 0) {
+    return { valid: false, reason: 'anchor log is empty', count: 0, keyIds: [], anchors: [] };
+  }
+
+  const anchors: InTotoStatement<AtticSnapshotPredicate>[] = [];
+  const keyIds = new Set<string>();
+  const seenCommits = new Set<string>();
+
+  for (let i = 0; i < lines.length; i++) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(lines[i]);
+    } catch {
+      return {
+        valid: false,
+        reason: `anchor log line ${i + 1} is not valid JSON`,
+        count: anchors.length,
+        keyIds: [...keyIds],
+        anchors,
+      };
+    }
+
+    const res = verifySnapshotAttestation(parsed, publicKey, opts);
+    if (!res.valid || !res.statement) {
+      return {
+        valid: false,
+        reason: `anchor log line ${i + 1} failed verification: ${res.reason ?? 'invalid'}`,
+        count: anchors.length,
+        keyIds: [...keyIds],
+        anchors,
+      };
+    }
+
+    const commitSha = res.statement.predicate.commitSha;
+    if (seenCommits.has(commitSha)) {
+      return {
+        valid: false,
+        reason: `anchor log line ${i + 1} repeats commitSha ${commitSha}`,
+        count: anchors.length,
+        keyIds: [...keyIds],
+        anchors,
+      };
+    }
+    seenCommits.add(commitSha);
+    if (res.keyId) keyIds.add(res.keyId);
+    anchors.push(res.statement);
+  }
+
+  const latest = anchors[anchors.length - 1].predicate;
+  return {
+    valid: true,
+    count: anchors.length,
+    keyIds: [...keyIds],
+    latestCommitSha: latest.commitSha,
+    latestSnapshotDigest: latest.snapshotDigest,
+    anchors,
   };
 }

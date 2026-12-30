@@ -689,7 +689,7 @@ test('the report tabulates the versions that carry provenance', async () => {
       '1.2.0    Booyaka101/runner-drift #34305025325/1  2026-09-09  no        YES',
     ].join('\n');
     assert.ok(text.includes(table), text);
-    assert.match(text, /1 provenance-referenced run is not in the attic and will be deleted on 2026-10-01\./);
+    assert.match(text, /1 provenance-referenced run is not in the attic and is past the retention cutoff \(enforced since 2026-10-01\)\./);
     assert.match(text, /^Run: actions-attic backfill Booyaka101\/runner-drift --archive \.\/attic$/m);
     // Versions published without provenance stay out of the way until asked for.
     assert.doesNotMatch(text, /^1\.1\.0/m);
