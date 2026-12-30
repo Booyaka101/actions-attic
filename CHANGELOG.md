@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.9.0 - 2026-12-30
+
+### Added
+
+- `verifyAnchorLog` in `src/attestation.ts` (exported from `src/exports.ts`) to validate every DSSE
+  anchor line in `attestations/anchors.jsonl` offline, rejecting malformed JSON, invalid Ed25519
+  signatures, scope mismatches, and duplicate commit SHAs.
+- `actions-attic keygen` (`--out-dir`, `--force`, `--json`) to generate Ed25519 key pairs for DSSE
+  attestation signing with `0o600` private-key permissions and deterministic `sha256:` key IDs.
+- `actions-attic verify` (`--archive`, `--public-key`, `--key-id`, `--repository`, `--ref`,
+  `--attestation`, `--history`, `--json`) to verify local or pulled archives offline against
+  `attestations/latest.dsse.json` (ignoring `attestations/` and local `attic.db*` index files) and,
+  with `--history`, every anchor in `attestations/anchors.jsonl`.
+- Attestation summary row (`anchored` / `unsigned` / `unreadable`, key ID prefix, anchor count) in
+  `actions-attic stats` and its `--json` output.
+
+### Changed
+
+- Updated `package.json`, `action.yml`, `src/cli.ts` help text, `src/action.ts`, `src/provenance.ts`,
+  and `README.md` from pre-2026-10-01 future-tense phrasing to ongoing retention enforcement.
+
 ## 1.8.1 - 2026-12-21
 
 ### Changed
