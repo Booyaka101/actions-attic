@@ -893,7 +893,10 @@ async function cmdVerify(args: Args): Promise<number> {
     throw new UsageError('verify needs --public-key <file>, e.g. `actions-attic verify --archive ./attic --public-key attic-attestation.pub`');
   }
   const dir = resolve(str(args, 'archive', 'attic'));
-  const attPath = str(args, 'attestation', DEFAULT_ATTESTATION_PATH).replace(/^\/+/, '');
+  const attPath = str(args, 'attestation', DEFAULT_ATTESTATION_PATH)
+    .replace(/\\/g, '/')
+    .replace(/^(\.\/)+/, '')
+    .replace(/^\/+/, '');
   const expectedKeyId = args.flags.get('key-id') === undefined ? undefined : str(args, 'key-id', '');
   const expectedRepository = args.flags.get('repository') === undefined ? undefined : str(args, 'repository', '');
   const expectedRef = args.flags.get('ref') === undefined ? undefined : asUsage(() => normalizeRef(str(args, 'ref', '')));
